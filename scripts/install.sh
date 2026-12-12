@@ -233,7 +233,7 @@ fi
 SERVICE_OK=0
 if [ "$WITH_SERVICE" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
-    log "(dry-run) would install + enable the systemd user service (nvllm daemon install --port $PORT)"
+    log "(dry-run) would install the systemd user service (nvllm daemon install --port $PORT)"
   elif "$ROOT/venv/bin/nvllm" daemon install --port "$PORT"; then
     SERVICE_OK=1
   else
@@ -275,11 +275,11 @@ fi
 
 # -------------------------------------------------------------------- summary ---
 if [ "$SERVICE_OK" -eq 1 ]; then
-  STEP2="  2. The service is already running (systemd user unit 'nvllm'):"
-  STEP2H="       nvllm list        (or: systemctl --user status nvllm)"
+  STEP2="  2. Start it as a resident service (autostart at boot + auto-restart):"
+  STEP2H="       nvllm start       (or: nvllm serve for the foreground)"
 else
-  STEP2="  2. Start the service:"
-  STEP2H="       nvllm serve       (foreground)     or:  nvllm daemon install"
+  STEP2="  2. Start it as a resident service (autostart at boot + auto-restart):"
+  STEP2H="       nvllm start       (or: nvllm serve for the foreground)"
 fi
 cat <<EOF
 
@@ -294,7 +294,9 @@ Next steps
        hf download nvidia/Llama-3.1-8B-Instruct-NVFP4
 $STEP2
 $STEP2H
-  3. Verify:
+  3. Control surfaces (equal features, two ways in):
+       nvllm tui        (terminal)      nvllm webui   (browser, on port $PORT)
+  4. Verify:
        curl -s localhost:$PORT/api/tags | jq
        curl -s localhost:$PORT/v1/chat/completions -d '{
          "model": "nvidia/Llama-3.1-8B-Instruct-NVFP4",

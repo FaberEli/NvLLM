@@ -1,0 +1,6 @@
+# The single-file WebUI must ship with the package (see pyproject's
+# package-data) — otherwise an installed service has no page to serve.
+include nvllm_service/webui.html
+include LICENSE
+include README.md
+include README.zh-CN.md

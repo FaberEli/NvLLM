@@ -1,0 +1,553 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NvLLM WebUI</title>
+<style>
+  :root {
+    --bg: #0f1117; --panel: #171a23; --panel2: #1e2230; --line: #2a2f3f;
+    --text: #e6e9f0; --muted: #9aa3b5;
+    --green: #3ddc84; --green-bg: rgba(61,220,132,.12);
+    --blue: #5eb3ff; --blue-bg: rgba(94,179,255,.12);
+    --amber: #ffc857; --amber-bg: rgba(255,200,87,.12);
+    --red: #ff6b6b; --red-bg: rgba(255,107,107,.12);
+    --accent: #7c5cff;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+    line-height: 1.6; font-size: 14px;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 14px 22px; border-bottom: 1px solid var(--line);
+    background: linear-gradient(135deg, #1a1f35 0%, #141722 100%);
+    position: sticky; top: 0; z-index: 10;
+  }
+  header .logo { font-size: 17px; font-weight: 700; color: var(--accent); }
+  header .ver { color: var(--muted); font-size: 12px; }
+  header .svc {
+    margin-left: auto; display: flex; align-items: center; gap: 8px;
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 999px;
+    padding: 4px 14px; font-size: 12.5px; color: var(--muted);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); display: inline-block; }
+  .dot.on { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  nav { display: flex; gap: 4px; padding: 10px 22px 0; border-bottom: 1px solid var(--line); }
+  nav button {
+    background: none; border: none; color: var(--muted); font-size: 14px;
+    padding: 8px 16px 10px; cursor: pointer; border-bottom: 2px solid transparent;
+  }
+  nav button.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  main { padding: 20px 22px 60px; max-width: 1080px; margin: 0 auto; }
+  .view { display: none; }
+  .view.active { display: block; }
+  h2 { font-size: 16px; margin-bottom: 4px; }
+  .sub { color: var(--muted); font-size: 12.5px; margin-bottom: 16px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 18px 20px; margin-bottom: 16px;
+  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+  .stat { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; }
+  .stat .n { font-size: 21px; font-weight: 700; color: var(--green); }
+  .stat .n.b { color: var(--blue); }
+  .stat .l { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  tr:last-child td { border-bottom: none; }
+  code { font-family: "SF Mono", Consolas, monospace; font-size: 12px; background: var(--panel2); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; color: #c8d2e4; word-break: break-all; }
+  .btn {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 14px; font-size: 13px; cursor: pointer;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .btn.danger { color: var(--red); border-color: rgba(255,107,107,.4); }
+  .btn.sm { padding: 3px 10px; font-size: 12px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  input[type=text], input[type=url], input[type=number], select {
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 8px;
+    color: var(--text); padding: 7px 12px; font-size: 13px; outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+  .pull-input { flex: 1; min-width: 260px; }
+  .badge { display: inline-block; border-radius: 5px; padding: 1px 8px; font-size: 11.5px; font-weight: 600; }
+  .badge.ok { background: var(--green-bg); color: var(--green); }
+  .badge.run { background: var(--blue-bg); color: var(--blue); }
+  .badge.err { background: var(--red-bg); color: var(--red); }
+  .badge.wait { background: var(--amber-bg); color: var(--amber); }
+  .progress { height: 8px; background: var(--panel2); border-radius: 99px; overflow: hidden; border: 1px solid var(--line); }
+  .progress > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--blue)); border-radius: 99px; transition: width .5s; }
+  .hint { color: var(--muted); font-size: 12.5px; }
+  .err-msg { color: var(--red); font-size: 12.5px; margin-top: 6px; }
+  .ok-msg { color: var(--green); font-size: 12.5px; margin-top: 6px; }
+  .tag { color: var(--muted); font-size: 11.5px; }
+  .kv { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
+  .kv:last-child { border-bottom: none; }
+  .kv .k { color: var(--muted); }
+  .mirror-opt { display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; margin-bottom: 8px; }
+  .mirror-opt input { accent-color: var(--accent); }
+  .probe-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .probe-dot.on { background: var(--green); } .probe-dot.off { background: var(--red); }
+  #toast {
+    position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 10px;
+    padding: 10px 20px; font-size: 13px; display: none; z-index: 99; box-shadow: 0 6px 24px rgba(0,0,0,.5);
+  }
+  .empty { color: var(--muted); text-align: center; padding: 30px 0; font-size: 13.5px; }
+  @media (max-width: 700px) { nav { overflow-x: auto; } }
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">NvLLM</span>
+  <span class="ver">WebUI · <span id="hdr-ver">…</span></span>
+  <span class="svc"><span class="dot" id="svc-dot"></span><span id="svc-text">服务连接中…</span></span>
+</header>
+<nav>
+  <button class="active" data-view="dash">仪表盘</button>
+  <button data-view="models">模型</button>
+  <button data-view="pull">下载模型</button>
+  <button data-view="mirror">镜像站</button>
+  <button data-view="engine">引擎</button>
+</nav>
+<main>
+  <!-- ================= 仪表盘 ================= -->
+  <section class="view active" id="view-dash">
+    <h2>仪表盘</h2>
+    <div class="sub">常驻服务状态快照（每 10 秒刷新）</div>
+    <div class="card">
+      <div class="grid" id="dash-stats"></div>
+    </div>
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <b style="font-size:13.5px">当前下载任务</b>
+        <span class="hint" id="dash-job-hint">无</span>
+      </div>
+      <div id="dash-jobs"><div class="empty">暂无进行中的下载</div></div>
+    </div>
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <b style="font-size:13.5px">已驻留模型</b>
+        <span class="hint">nvllm ps</span>
+      </div>
+      <div id="dash-workers"><div class="empty">无</div></div>
+    </div>
+  </section>
+
+  <!-- ================= 模型 ================= -->
+  <section class="view" id="view-models">
+    <h2>模型</h2>
+    <div class="sub">来自本地 HuggingFace 缓存 · <span id="models-count"></span></div>
+    <div class="card">
+      <div class="row" style="margin-bottom:12px">
+        <input type="text" id="models-filter" placeholder="过滤（org 或名称关键词）…" style="flex:1;min-width:220px">
+        <button class="btn sm" id="models-refresh">↻ 重新扫描缓存</button>
+      </div>
+      <table>
+        <thead><tr><th>名称</th><th>规格</th><th>能力</th><th>大小</th><th>操作</th></tr></thead>
+        <tbody id="models-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ================= 下载 ================= -->
+  <section class="view" id="view-pull">
+    <h2>下载模型</h2>
+    <div class="sub">nvllm pull 的 Web 版 — 从 HuggingFace（或已配置镜像）下载到本地缓存，完成后自动出现在「模型」页</div>
+    <div class="card">
+      <div class="row">
+        <input type="text" class="pull-input" id="pull-name" placeholder="org/name，例如 nvidia/Qwen3-8B-NVFP4（可带 :tag）">
+        <button class="btn primary" id="pull-go">下载</button>
+      </div>
+      <div id="pull-mirror-tag" class="hint" style="margin-top:8px"></div>
+      <div id="pull-msg"></div>
+    </div>
+    <div class="card">
+      <b style="font-size:13.5px">下载任务</b>
+      <div id="pull-jobs" style="margin-top:12px"><div class="empty">暂无任务</div></div>
+    </div>
+  </section>
+
+  <!-- ================= 镜像 ================= -->
+  <section class="view" id="view-mirror">
+    <h2>镜像站配置</h2>
+    <div class="sub">下载与元数据请求走哪个端点 — 与 CLI 共享同一份配置（hf.json）</div>
+    <div class="card">
+      <label class="mirror-opt"><input type="radio" name="mirror" value="auto" id="mirror-auto"><span><b>自动选择</b> <span class="hint">— 依次探测官方端点与下方镜像，用第一个可达的（结果缓存 10 分钟）</span></span></label>
+      <label class="mirror-opt"><input type="radio" name="mirror" value="direct"><span><b>仅官方</b> <span class="hint">— 强制 https://huggingface.co</span></span></label>
+      <label class="mirror-opt"><input type="radio" name="mirror" value="custom" id="mirror-custom"><span><b>固定端点</b>：<input type="text" id="mirror-custom-url" placeholder="https://…（以 http 开头）" style="width:280px;margin-left:8px"></span></label>
+      <div id="mirror-msg"></div>
+      <div style="margin-top:14px" class="row">
+        <button class="btn primary" id="mirror-save">保存配置</button>
+        <button class="btn" id="mirror-probe">探测当前端点</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <b style="font-size:13.5px">镜像列表</b>
+        <input type="text" id="mirror-add" placeholder="https://hf-mirror.com" style="flex:1;min-width:200px">
+        <button class="btn sm" id="mirror-add-btn">添加</button>
+      </div>
+      <div id="mirror-list"></div>
+      <div class="hint" style="margin-top:8px">「自动选择」模式依次探测：官方端点 + 本列表（按先后顺序，第一个可达即用）。</div>
+    </div>
+    <div class="card">
+      <b style="font-size:13.5px">探测结果</b>
+      <div id="probe-results" style="margin-top:10px"><div class="hint">点「探测当前端点」查看延迟</div></div>
+    </div>
+  </section>
+
+  <!-- ================= 引擎 ================= -->
+  <section class="view" id="view-engine">
+    <h2>vLLM 引擎</h2>
+    <div class="sub">把 vLLM 的开源项目文件拉到 NvLLM 自己的隔离环境里（不污染系统环境）</div>
+    <div class="card">
+      <b style="font-size:13.5px">隔离环境</b>
+      <div id="engine-info" style="margin-top:10px"><div class="hint">加载中…</div></div>
+    </div>
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <b style="font-size:13.5px">拉取 vLLM 源码</b>
+        <input type="text" id="engine-ref" placeholder="版本或分支（留空 = 默认 main）" style="flex:1;min-width:200px">
+      </div>
+      <label class="mirror-opt" style="margin-bottom:12px"><input type="checkbox" id="engine-install" checked><span><b>同时安装到隔离环境</b> <span class="hint">— pip install -e 到 NvLLM 专属 venv（编译内核，需数分钟）</span></span></label>
+      <div class="row">
+        <button class="btn primary" id="engine-pull">拉取</button>
+        <span class="hint" id="engine-msg"></span>
+      </div>
+      <div id="engine-jobs" style="margin-top:12px"><div class="empty">暂无引擎任务</div></div>
+    </div>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let modelsCache = [];
+let pollTimer = null;
+
+function toast(msg, ms = 2600) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.style.display = "block";
+  clearTimeout(t._tm);
+  t._tm = setTimeout(() => { t.style.display = "none"; }, ms);
+}
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  let body = null;
+  try { body = await r.json(); } catch (e) {}
+  if (!r.ok) {
+    const detail = (body && (body.detail || body.error)) || ("HTTP " + r.status);
+    throw new Error(detail);
+  }
+  return body;
+}
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function humanBytes(n) {
+  if (!n || n <= 0) return "—";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(n >= 100 || i === 0 ? 0 : 1) + " " + u[i];
+}
+
+// ---- tabs ----
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("nav button").forEach(x => x.classList.remove("active"));
+  document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+  b.classList.add("active");
+  $("view-" + b.dataset.view).classList.add("active");
+});
+
+// ---- dashboard ----
+async function dash() {
+  try {
+    const s = await api("/api/service");
+    $("svc-dot").classList.toggle("on", !!s.up);
+    $("svc-text").textContent = s.up
+      ? "服务在线 · " + (s.version || "?") + " · " + ((s.service && s.service.url) || "")
+      : "服务离线（nvllm start）";
+    if (!s.up) { $("dash-stats").innerHTML = '<div class="empty">常驻服务未运行 — 先执行 <code>nvllm start</code></div>'; return; }
+    const d = await api("/api/doctor");
+    const m = d.models || {};
+    const g = d.gpu || {};
+    const router = d.router || {};
+    const sv = s.service || {};
+    const stats = [
+      [m.total || 0, "模型总数（缓存）", ""],
+      [m.supported != null ? m.supported : "—", "可服务", "b"],
+      [m.decision != null ? m.decision : "—", "决策模型", "b"],
+      [g.name || "未知", "GPU", "b"],
+      [router.enabled ? "开" : "关", "AutoRouter", ""],
+      [sv.active ? "运行中" : "已停止", "常驻服务", "b"],
+      [sv.enabled ? "开机自启" : "不自启", "开机自启", "b"],
+    ];
+    $("dash-stats").innerHTML = stats.map(x =>
+      '<div class="stat"><div class="n ' + (x[2] || "") + '">' + esc(x[0]) + '</div><div class="l">' + esc(x[1]) + "</div></div>"
+    ).join("");
+  } catch (e) {
+    $("svc-dot").classList.remove("on");
+    $("svc-text").textContent = "无法连接";
+  }
+  renderJobs($("dash-jobs"), true);
+  try {
+    const w = await api("/api/ps");
+    const rows = (w.models || []).map(x =>
+      "<tr><td><code>" + esc(x.name) + "</code></td><td>" + humanBytes(x.size) + "</td><td>" + esc(x.until || "") + "</td></tr>"
+    );
+    $("dash-workers").innerHTML = rows.length ? "<table><tbody>" + rows.join("") + "</tbody></table>" : '<div class="empty">无驻留模型</div>';
+  } catch (e) { /* service down */ }
+}
+
+// ---- jobs (shared by dash + pull views) ----
+async function renderJobs(el, compact) {
+  try {
+    const j = await api("/api/hf/jobs");
+    const jobs = j.jobs || [];
+    if (!jobs.length) { el.innerHTML = '<div class="empty">暂无任务</div>'; return; }
+    el.innerHTML = jobs.map(x => jobCard(x, compact)).join("");
+  } catch (e) {
+    el.innerHTML = '<div class="err-msg">' + esc(e.message) + "</div>";
+  }
+}
+function pct(x) {
+  if (x.bytes_total > 0 && x.bytes_done > 0) return Math.min(100, x.bytes_done / x.bytes_total * 100);
+  if (x.files_total > 0 && x.files_done > 0) return Math.min(100, x.files_done / x.files_total * 100);
+  return x.status === "done" ? 100 : 0;
+}
+function jobCard(x, compact) {
+  const badge = x.status === "done" ? '<span class="badge ok">完成</span>'
+    : x.status === "error" ? '<span class="badge err">失败</span>'
+    : '<span class="badge run">下载中</span>';
+  const rate = x.bytes_done > 0 && x.seconds > 0 ? (x.bytes_done / 1e6 / x.seconds).toFixed(1) + " MB/s" : "";
+  const line2 = x.status === "running"
+    ? (x.bytes_total ? humanBytes(x.bytes_done) + " / " + humanBytes(x.bytes_total) + " · " + rate :
+       (x.files_total ? x.files_done + " / " + x.files_total + " 文件" : "准备中"))
+    : x.status === "error" ? x.error : (x.files_total || 0) + " 文件 · " + humanBytes(x.bytes_done);
+  return '<div style="border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin-bottom:8px;background:var(--panel2)">' +
+    '<div class="row"><code style="font-size:12.5px">' + esc(x.repo + ":" + x.revision) + "</code>" +
+    '<span class="tag">' + esc(x.endpoint) + " · " + esc(x.source) + "</span>" +
+    '<span style="margin-left:auto">' + badge + (x.status !== "done" ? ' <span class="tag">' + x.seconds + "s</span>" : "") + "</span></div>" +
+    (compact ? "" : '<div class="progress" style="margin-top:8px"><div style="width:' + pct(x).toFixed(1) + '%"></div></div>') +
+    '<div class="hint" style="margin-top:4px">' + esc(line2) + "</div>" +
+    (x.status === "error" ? '<div class="err-msg">' + esc(x.error) + "</div>" : "") +
+    "</div>";
+}
+
+// ---- models ----
+async function loadModels() {
+  try {
+    const d = await api("/api/tags");
+    modelsCache = d.models || [];
+    renderModels();
+  } catch (e) {
+    $("models-body").innerHTML = '<tr><td colspan="5" class="err-msg">' + esc(e.message) + "</td></tr>";
+  }
+}
+function renderModels() {
+  const f = ($("models-filter").value || "").toLowerCase();
+  const rows = modelsCache.filter(m => !f || m.name.toLowerCase().includes(f));
+  $("models-count").textContent = "共 " + modelsCache.length + " 个" + (f ? "（过滤后 " + rows.length + "）" : "");
+  $("models-body").innerHTML = rows.map(m => {
+    const det = m.details || {};
+    const spec = [det.parameter_size, det.quantization_level, det.context_length ? det.context_length + " ctx" : null].filter(Boolean).join(" · ") || "—";
+    const caps = (m.capabilities || []).join(", ") || "—";
+    return "<tr><td><code>" + esc(m.name) + "</code>" +
+      (det.decision_model ? ' <span class="tag">决策</span>' : "") + "</td>" +
+      "<td>" + esc(spec) + "</td><td>" + esc(caps) + "</td><td>" + humanBytes(m.size) + "</td>" +
+      '<td class="row" style="gap:6px"><button class="btn sm" onclick="stopModel(' + JSON.stringify(esc(m.name)).replace(/"/g, "&quot;") + ')">卸载</button>' +
+      '<button class="btn sm danger" onclick="delCache(' + JSON.stringify(esc(m.name.split(":")[0])).replace(/"/g, "&quot;") + ')">删缓存</button></td></tr>';
+  }).join("") || '<tr><td colspan="5" class="empty">无匹配模型</td></tr>';
+}
+async function stopModel(name) {
+  try { await api("/api/unload", { method: "POST", body: JSON.stringify({ model: name }), headers: {"Content-Type":"application/json"}}); toast("已卸载 " + name); loadModels(); }
+  catch (e) { toast("失败：" + e.message); }
+}
+async function delCache(repo) {
+  if (!confirm("确认从 HF 缓存删除 " + repo + " ？\n（将移除缓存目录，模型不再出现在列表中）")) return;
+  try { await api("/api/hf/cache/" + encodeURIComponent(repo).replace(/%2F/g, "/"), { method: "DELETE" }); toast("已删除 " + repo); loadModels(); dash(); }
+  catch (e) { toast("失败：" + e.message); }
+}
+
+// ---- pull ----
+async function updatePullMirrorTag() {
+  try {
+    const c = await api("/api/hf/config");
+    const mode = c.mirror || "auto";
+    $("pull-mirror-tag").textContent = mode === "auto"
+      ? "镜像策略：自动选择（官方 + 配置镜像，首个可达）"
+      : mode === "direct" ? "镜像策略：仅官方 huggingface.co" : "镜像策略：固定 " + mode;
+  } catch (e) { /* service down */ }
+}
+async function doPull() {
+  const name = $("pull-name").value.trim();
+  if (!name) return;
+  $("pull-msg").innerHTML = "";
+  try {
+    const j = await api("/api/hf/pull", { method: "POST", body: JSON.stringify({ model: name }), headers: { "Content-Type": "application/json" } });
+    toast("已开始下载 " + j.repo + "（" + j.endpoint + "）");
+    renderJobs($("pull-jobs"), false);
+    dash();
+  } catch (e) {
+    $("pull-msg").innerHTML = '<div class="err-msg">' + esc(e.message) + "</div>";
+  }
+}
+$("pull-go").onclick = doPull;
+$("pull-name").addEventListener("keydown", e => { if (e.key === "Enter") doPull(); });
+$("models-refresh").onclick = async () => {
+  try { await api("/api/refresh", { method: "POST" }); loadModels(); toast("已重新扫描缓存"); }
+  catch (e) { toast("失败：" + e.message); }
+};
+$("mirror-save").onclick = () => saveMirror(false);
+$("mirror-probe").onclick = probe;
+$("mirror-add-btn").onclick = async () => {
+  const u = $("mirror-add").value.trim();
+  if (!/^https?:\/\//.test(u)) { toast("镜像地址需以 http:// 或 https:// 开头"); return; }
+  if (!mirrorListCache.includes(u)) { mirrorListCache.push(u); renderMirrorList(mirrorListCache); await saveMirror(true); }
+  $("mirror-add").value = "";
+};
+
+// ---- mirror ----
+async function loadMirror() {
+  try {
+    const c = await api("/api/hf/config");
+    const mode = c.mirror || "auto";
+    if (mode === "auto") $("mirror-auto").checked = true;
+    else if (mode === "direct") document.querySelector('input[name=mirror][value=direct]').checked = true;
+    else { $("mirror-custom").checked = true; $("mirror-custom-url").value = mode; }
+    renderMirrorList(c.mirrors || []);
+  } catch (e) { $("mirror-msg").innerHTML = '<div class="err-msg">' + esc(e.message) + "</div>"; }
+}
+let mirrorListCache = [];
+function renderMirrorList(list) {
+  mirrorListCache = list;
+  $("mirror-list").innerHTML = list.map((m, i) =>
+    '<div class="row" style="padding:6px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;margin-bottom:6px">' +
+    '<span class="probe-dot" id="pd-' + i + '"></span><code style="flex:1">' + esc(m) + "</code>" +
+    '<button class="btn sm danger" onclick="rmMirror(' + i + ')">移除</button></div>'
+  ).join("") || '<div class="hint">（空）</div>';
+}
+async function rmMirror(i) {
+  mirrorListCache.splice(i, 1);
+  renderMirrorList(mirrorListCache);
+  await saveMirror(true);
+}
+async function saveMirror(silent) {
+  const radio = document.querySelector('input[name=mirror]:checked');
+  let mirror = radio ? radio.value : "auto";
+  if (mirror === "custom") {
+    const u = $("mirror-custom-url").value.trim();
+    if (!/^https?:\/\//.test(u)) { $("mirror-msg").innerHTML = '<div class="err-msg">固定端点需以 http:// 或 https:// 开头</div>'; return; }
+    mirror = u;
+  }
+  try {
+    await api("/api/hf/config", { method: "POST", body: JSON.stringify({ mirror: mirror, mirrors: mirrorListCache }), headers: { "Content-Type": "application/json" } });
+    if (!silent) { $("mirror-msg").innerHTML = '<div class="ok-msg">已保存（与 CLI 共享 hf.json）</div>'; loadMirror(); updatePullMirrorTag(); }
+  } catch (e) { $("mirror-msg").innerHTML = '<div class="err-msg">' + esc(e.message) + "</div>"; }
+}
+async function probe() {
+  const radio = document.querySelector('input[name=mirror]:checked');
+  let urls;
+  if (radio && radio.value === "direct") urls = ["https://huggingface.co"];
+  else if (radio && radio.value === "custom") urls = [$("mirror-custom-url").value.trim()];
+  else {
+    const c = await api("/api/hf/config");
+    urls = ["https://huggingface.co", ...(c.mirrors || [])];
+    if ((c.mirror || "auto") !== "auto" && !urls.includes(c.mirror)) urls.unshift(c.mirror);
+  }
+  $("probe-results").innerHTML = '<div class="hint">探测中…</div>';
+  try {
+    const r = await api("/api/hf/probe", { method: "POST", body: JSON.stringify({ endpoints: urls }), headers: { "Content-Type": "application/json" } });
+    $("probe-results").innerHTML = (r.results || []).map(x =>
+      '<div class="row" style="padding:6px 10px;border-bottom:1px dashed var(--line)">' +
+      '<span class="probe-dot ' + (x.ok ? "on" : "off") + '"></span>' +
+      '<code style="flex:1">' + esc(x.endpoint) + "</code>" +
+      '<span class="tag">' + (x.ok ? x.latency_ms.toFixed(0) + " ms ✓" : "不可达 ✕") + "</span></div>"
+    ).join("");
+    // light up the dots in the mirror list
+    (r.results || []).forEach((x, i) => { const d = $("pd-" + i); if (d) d.className = "probe-dot " + (x.ok ? "on" : "off"); });
+  } catch (e) {
+    $("probe-results").innerHTML = '<div class="err-msg">' + esc(e.message) + "</div>";
+  }
+}
+
+// ---- engine (vLLM sources in the isolated environment) ----
+async function loadEngine() {
+  try {
+    const r = await api("/api/engine");
+    const e = (r.engine || {});
+    const src = e.source || {};
+    const inst = e.installed || {};
+    const rows = [
+      ["隔离环境根目录", e.root || "—"],
+      ["专属 venv", e.venv || "—"],
+      ["vLLM 源码", src.present ? (src.path + (src.ref ? "  @ " + src.ref : "")) : "尚未拉取"],
+      ["已安装 vLLM", inst.version || "—"],
+    ];
+    $("engine-info").innerHTML = '<table><tbody>' + rows.map(x =>
+      "<tr><td style=\"width:190px;color:var(--muted)\">" + esc(x[0]) + "</td><td><code>" + esc(x[1]) + "</code></td></tr>"
+    ).join("") + "</tbody></table>";
+  } catch (e) {
+    $("engine-info").innerHTML = '<div class="err-msg">' + esc(e.message) + "</div>";
+  }
+}
+async function loadEngineJobs() {
+  try {
+    const r = await api("/api/engine/jobs");
+    const jobs = (r.jobs || []).slice().reverse();
+    if (!jobs.length) { $("engine-jobs").innerHTML = '<div class="empty">暂无引擎任务</div>'; return; }
+    $("engine-jobs").innerHTML = jobs.map(x => {
+      const badge = x.status === "done" ? '<span class="badge ok">完成</span>'
+        : x.status === "error" ? '<span class="badge err">失败</span>'
+        : '<span class="badge run">进行中</span>';
+      const detail = x.status === "error" ? esc(x.error || "") : esc(x.progress || "");
+      return '<div style="border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin-bottom:8px;background:var(--panel2)">' +
+        '<div class="row"><code style="font-size:12.5px">' + esc(x.id + " · " + (x.ref || "default")) + "</code>" + badge + "</div>" +
+        '<div class="hint" style="margin-top:6px">' + detail + "</div></div>";
+    }).join("");
+  } catch (e) {
+    $("engine-jobs").innerHTML = '<div class="err-msg">' + esc(e.message) + "</div>";
+  }
+}
+$("engine-pull").onclick = async () => {
+  const ref = $("engine-ref").value.trim();
+  const install = $("engine-install").checked;
+  $("engine-msg").textContent = "正在启动…";
+  try {
+    await api("/api/engine/pull", { method: "POST", body: JSON.stringify({ ref: ref || null, install: install }), headers: {"Content-Type":"application/json"} });
+    $("engine-msg").textContent = "已启动（引擎任务在服务中运行）";
+    loadEngineJobs();
+  } catch (e) {
+    $("engine-msg").textContent = "失败: " + e.message;
+  }
+};
+
+// ---- init + polling ----
+async function init() {
+  try {
+    const h = await api("/healthz");
+    $("hdr-ver").textContent = "v" + h.version;
+  } catch (e) { $("hdr-ver").textContent = "offline"; }
+  dash();
+  loadModels();
+  updatePullMirrorTag();
+  loadMirror();
+  renderJobs($("pull-jobs"), false);
+  loadEngine();
+  loadEngineJobs();
+  setInterval(dash, 10000);
+  pollTimer = setInterval(() => { renderJobs($("pull-jobs"), false); renderJobs($("dash-jobs"), true); loadEngineJobs(); }, 3000);
+}
+init();
+</script>
+</body>
+</html>

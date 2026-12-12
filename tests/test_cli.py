@@ -102,21 +102,21 @@ def test_show_unknown(nvllm_env, capsys):
     assert "not found" in capsys.readouterr().err
 
 
-# ---- stop --------------------------------------------------------------------
+# ---- unload (the model-unload command; `nvllm stop` stops the *service*) ---------
 
 
-def test_stop(nvllm_env, capsys):
+def test_unload(nvllm_env, capsys):
     _load_model(nvllm_env)
     assert "acme/TinyLM:main" in _loaded_names(nvllm_env)
-    rc = cli.main(["stop", "acme/TinyLM"])  # bare name must resolve server-side
+    rc = cli.main(["unload", "acme/TinyLM"])  # bare name must resolve server-side
     out = capsys.readouterr().out
     assert rc == 0
     assert "unloaded 'acme/TinyLM:main'" in out
     assert _loaded_names(nvllm_env) == []
 
 
-def test_stop_not_loaded(nvllm_env, capsys):
-    rc = cli.main(["stop", "acme/Embedder"])
+def test_unload_not_loaded(nvllm_env, capsys):
+    rc = cli.main(["unload", "acme/Embedder"])
     assert rc == 1
     assert "not loaded" in capsys.readouterr().err
 
@@ -216,12 +216,103 @@ def test_repl_unknown_command(nvllm_env):
 # ---- refusals / help / version -------------------------------------------------
 
 
-def test_pull_refused(capsys):
-    rc = cli.main(["pull", "llama3.2"])
+def test_pull_help_mentions_it_is_real(capsys):
+    """`pull` is a real subcommand since 0.9.0 (HF download engine in the
+    service); the bare top-level help must advertise it."""
+    rc = cli.main(["help"])
     out = capsys.readouterr().out
+    assert rc == 0
+    assert "nvllm pull MODEL" in out
+    assert "nvllm webui" in out
+
+
+def test_pull_bare_name_rejected(nvllm_env, capsys):
+    """A name without an org/ prefix is rejected server-side (400)."""
+    rc = cli.main(["pull", "llama3.2"])
     assert rc == 1
-    assert "does not download" in out
-    assert "hf download" in out
+    err = capsys.readouterr().err
+    assert "org/name" in err
+
+
+def test_pull_unknown_repo_error(nvllm_env, settings, monkeypatch, capsys):
+    """A download that fails surfaces the job's error (CLI rc 1, no traceback)."""
+    import nvllm_service.hf as h
+
+    h.save_config(settings.state_dir(), {"mirror": "direct", "mirrors": []})  # no network probes
+
+    def boom(*a, **k):
+        raise RuntimeError("404: model not found")
+
+    monkeypatch.setattr(h, "download", boom)
+    rc = cli.main(["pull", "nope/Nope"])
+    assert rc == 1
+    assert "404: model not found" in capsys.readouterr().err
+
+
+def test_pull_success_then_list(nvllm_env, settings, monkeypatch, capsys):
+    """End-to-end: `nvllm pull` downloads (fake engine), and because the service
+    re-scans the cache in place when the job finishes, the model appears in
+    `nvllm list` WITHOUT a service restart."""
+    import json as _json
+
+    import nvllm_service.hf as h
+
+    h.save_config(settings.state_dir(), {"mirror": "direct", "mirrors": []})  # no network probes
+
+    hub = settings.hub_root()
+    sha = "a" * 40  # any 40-hex ref; discovery is ref-agnostic for the listing
+
+    def fake_download(repo_id, revision, cache_dir, endpoint, **kw):
+        # build the cache entry the way the real engine would
+        d = hub / f"models--{repo_id.replace('/', '--')}"
+        (d / "refs").mkdir(parents=True, exist_ok=True)
+        (d / "refs" / "main").write_text(sha)
+        snap = d / "snapshots" / sha
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / "config.json").write_text(_json.dumps(
+            {"architectures": ["FreshLMForCausalLM"], "model_type": "fresh", "hidden_size": 32,
+             "num_hidden_layers": 1, "vocab_size": 64}
+        ))
+        (snap / "model.safetensors").write_bytes(b"\0" * 256)
+        return str(snap)
+
+    monkeypatch.setattr(h, "download", fake_download)
+    rc = cli.main(["pull", "acme/FreshLM"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "pulling acme/FreshLM:main" in out
+    assert "success" in out
+    assert "acme/FreshLM is now in the local cache" in out
+    # the catalog auto-refreshed: no service restart needed
+    capsys.readouterr()
+    assert cli.main(["list"]) == 0
+    assert "acme/FreshLM:main" in capsys.readouterr().out
+
+
+def test_pull_second_concurrent_rejected(nvllm_env, settings, monkeypatch, capsys):
+    """One download at a time: a second pull while one is running gets a
+    409 → rc 1 with an actionable message."""
+    import threading
+
+    import nvllm_service.hf as h
+
+    h.save_config(settings.state_dir(), {"mirror": "direct", "mirrors": []})
+    gate = threading.Event()
+
+    def slow_download(*a, **k):
+        gate.wait(5)  # block until the test releases it
+        return str(settings.hub_root())
+
+    monkeypatch.setattr(h, "download", slow_download)
+    # start the first pull (it blocks in the job thread)
+    import httpx as _httpx
+
+    r = _httpx.post(f"{nvllm_env}/api/hf/pull", json={"model": "acme/Busy"})
+    assert r.status_code == 200
+    rc = cli.main(["pull", "acme/Second"])
+    assert rc == 1
+    assert "already running" in capsys.readouterr().err
+    gate.set()  # let the blocked job finish (clean shutdown)
 
 
 # NOTE: `rm` of a REAL model (guidance + rc 1) is covered by
@@ -239,7 +330,9 @@ def test_help(capsys):
     rc = cli.main(["help"])
     out = capsys.readouterr().out
     assert rc == 0
-    for token in ("nvllm serve", "nvllm daemon", "nvllm list", "nvllm run", "nvllm launch", "nvllm stop", "NVLLM_SERVER"):
+    for token in ("nvllm serve", "nvllm daemon", "nvllm list", "nvllm run", "nvllm launch",
+                   "nvllm start", "nvllm stop", "nvllm restart", "nvllm status",
+                   "nvllm tui", "nvllm webui", "nvllm engine", "NVLLM_SERVER"):
         assert token in out
 
 
@@ -248,6 +341,29 @@ def test_no_args_prints_help(capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "nvllm serve" in out
+
+
+# ---- engine (the vLLM engine in the isolated environment) ------------------------
+
+
+def test_engine_status(nvllm_env, capsys):
+    rc = cli.main(["engine", "status"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "engine root:" in out
+    assert "isolated venv:" in out
+
+
+def test_engine_pull(nvllm_env, monkeypatch, capsys):
+    from nvllm_service import engine
+
+    monkeypatch.setattr(engine, "clone_source", lambda ref=None, on_log=None: (0, "ok"))
+    monkeypatch.setattr(engine, "_pip_install", lambda src, on_log=None: (0, "ok"))
+    rc = cli.main(["engine", "pull", "--ref", "v0.31.0", "--no-install"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "engine pull started" in out
+    assert "success" in out
 
 
 # ---- did-you-mean (unknown commands) -------------------------------------------

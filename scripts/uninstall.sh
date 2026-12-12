@@ -45,7 +45,7 @@ done
 
 # -------------------------------------------------------------------- service ---
 # (both the current nvllm unit and the legacy nvllm-serve unit)
-for unit in nvllm.service nvllm-serve.service; do
+for unit in nvllm.service nvllm-serve.service nvllm-webui.service; do
   if [ -f "$HOME/.config/systemd/user/$unit" ]; then
     log "disabling + stopping systemd user service (${unit%.service})"
     systemctl --user disable --now "${unit%.service}" 2>/dev/null || true

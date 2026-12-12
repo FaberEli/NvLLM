@@ -28,7 +28,7 @@
 > --version` / `-V` 在 CLI 顶层直接处理（与 `--help` 同级），版本旗标恢复可用、安装
 > 流程完整跑完。+2 测试 → **221 全绿**。
 >
-> **0.8.2（本版本）：** **模型加载失败时的快速、可操作反馈**（由 2026-11-06 真实
+> **0.8.2：** **模型加载失败时的快速、可操作反馈**（由 2026-11-06 真实
 > 使用事故驱动：128B 加载 OOM——*No available memory for the cache blocks*——
 > `vllm serve` 父进程卡在 teardown 不退出，触发加载的请求干等到 30 分钟
 > `load_timeout` 才 502，错误里只有一句 "see \<log_path\>"）。现就绪等待每轮
@@ -40,6 +40,34 @@
 > settings.json（泄漏的环境值要么在原生白名单门禁上原地死掉、要么静默覆盖
 > settings.json 的模型名；本会话本身就跑在 NvLLM 上的自用环境暴露了它）。
 > +2 测试 → **223 全绿**。
+>
+> **0.9.0（本版本）：** **按需 WebUI + 真实的模型下载。** `nvllm
+> webui start|stop|restart|status` 按需启动单文件控制面板（仪表盘 / 模型 / 拉取
+> / 镜像站设置 / 下载进度）——独立进程（默认 8024 端口，`$NVLLM_WEBUI_PORT`），
+> **平时不启动、不占任何资源**。`nvllm pull <org>/<name>[:tag]`（对标 Ollama，
+> 支持 `--mirror URL` / `--direct`）从 HuggingFace 下载到服务本就读取的 hub
+> 缓存；下载跑在**常驻服务**里（任务存储），所以 WebUI 关掉、CLI 退出都不影响
+> 下载——Ctrl-C 只是断开跟随。镜像站自动选择：先探测官方源、再探测你配置的
+> 镜像站（默认含 hf-mirror.com），结果缓存 10 分钟，从不改动 `HF_ENDPOINT`；
+> 配置存于一份共享的 `hf.json`（WebUI 的镜像站页签编辑的就是它）。下载完成后
+> 原地重扫模型目录——**无需重启**，`nvllm list` 立即可见。+56 测试 → **279
+> 全绿**。
+>
+> **0.10.0（本版本）：** **两套平等的控制界面 + 真正的服务生命周期 + 隔离环境里的
+> vLLM 引擎。**
+> **TUI 与 WebUI，无权限高低：** `nvllm tui`（终端）与 `nvllm webui`（浏览器）
+> 提供**同样的功能**——仪表盘 / 模型 / 拉取 / 镜像站 / 引擎 / 日志——**只有交互方式
+> 不同**。WebUI 现在由常驻服务**在自己的端口（8004）直接提供**：没有第二个进程，
+> 也没有代理层。
+> **服务生命周期：** `nvllm start`（enable + start → 开机自启 + 崩溃自动重启）、
+> `nvllm stop`（disable + stop → 同时取消自启与自动重启）、`nvllm restart`（仅重启，
+> **不改动**自启设置）、`nvllm status`。安装与启动现在是两个动作：`install.sh`
+> 负责安装服务单元，`nvllm start` 负责拉起它（模型卸载改为 `nvllm unload
+> MODEL`）。
+> **隔离环境里的引擎：** 在任一界面里都能把 **vLLM 的开源项目文件**拉进 NvLLM
+> 自己的环境（`$NVLLM_HOME/engine` + 专属 venv）并安装到那里——驱动本地模型的
+> 引擎从��不碰系统 Python。CLI 侧对应 `nvllm engine status|pull`。
+> +30 测试 → **309 全绿**。
 
 为在 **DGX Spark (GB10)** 统一内存上以全速运行 **NVFP4 量化**模型而生。它从本地 HuggingFace hub 缓存中发现模型，在固定单一端口（默认 **8004**）上提供服务，并暴露 **Ollama**（`/api/*`）、**OpenAI**（`/v1/*`）和 **Anthropic**（`/v1/messages`）三套 API。每个模型各跑在自己的 `vllm serve` 子进程中，崩溃相互隔离，监督者可回收并重启。
 
@@ -69,7 +97,7 @@ nvllm launch claude -p "hello"       # 用本地模型驱动 Claude Code
 nvllm launch codex exec "say hi"     # 用本地模型驱动 Codex CLI
 nvllm launch --list                  # 支持的 Agent + 可用性
 nvllm ps                             # 已加载（常驻）模型 + 保留期限
-nvllm stop nvidia/Qwen3-8B-NVFP4     # 卸载一个模型
+nvllm unload nvidia/Qwen3-8B-NVFP4   # 卸载一个模型（nvllm stop = 停止服务）
 nvllm logs                           # 列出日志文件 + 查看服务日志尾部
 nvllm logs <model> -f                # 跟随一个日志（service.log 或某模型）
 nvllm doctor                         # 环境 + 服务健康报告
@@ -129,14 +157,22 @@ nvllm run <模型> --tools tools.json "查一下北京的天气"      # OpenAI �
 |---|---|---|
 | `nvllm serve` | `ollama serve` | 前台启动服务 |
 | `nvllm daemon …` | — | NvLLM 独有：安装 / 启动 / 停止 / 查看 systemd 用户服务（0.8.0 起默认安装） |
+| `nvllm start` | — | NvLLM 独有（0.10.0）：启动常驻服务——开机自启 + 崩溃自动重启 |
+| `nvllm stop` | — | NvLLM 独有（0.10.0）：停止常驻服务（同时取消自启与自动重启） |
+| `nvllm restart` | — | NvLLM 独有（0.10.0）：重启服务——**不影响**自启设置 |
+| `nvllm status` | — | NvLLM 独有（0.10.0）：服务状态——已安装 / 自启 / 运行中 / 地址 |
+| `nvllm tui` | — | NvLLM 独有（0.10.0）：终端控制界面——与 WebUI 功能完全相同 |
+| `nvllm webui` | — | NvLLM 独有（0.10.0）：浏览器控制界面——就在服务自己的端口（8004） |
+| `nvllm engine status|pull` | — | NvLLM 独有（0.10.0）：隔离环境里的 vLLM 开源项目文件 |
+| `nvllm webui start|stop|restart|status` | — | NvLLM 独有（0.9.0）：按需 WebUI——需要时启动控制面板，不用时停止（停止时零开销） |
 | `nvllm list` | `ollama list` | NvLLM 列出**本地 HF 缓存**；Ollama 列出从注册表下载的模型 |
 | `nvllm run` | `ollama run` | 一次性提问或交互式 REPL |
 | `nvllm ps` | `ollama ps` | 已加载的模型 |
-| `nvllm stop` | `ollama stop` | 卸载模型 |
+| `nvllm unload MODEL` | `ollama stop` | 卸载模型（0.10.0 起 `nvllm stop` 停止的是**服务**） |
 | `nvllm show` | `ollama show` | 模型详情 |
 | `nvllm launch` | `ollama launch` | 用本地模型启动本地 Agent（Claude Code / Codex / …） |
 | `nvllm create NAME --from M` | `ollama create` | **仅元数据**：基础 + system + 参数（NvLLM 从不复制权重；Ollama 构建 GGUF） |
-| `nvllm pull` | `ollama pull` | **不集成**——NvLLM 从不下载模型；打印指引（`hf download <org>/<name>`） |
+| `nvllm pull <org>/<name>[:tag]` | `ollama pull` | **0.9.0 起真实可用**——从 HuggingFace（官方源或自动选中的镜像站）下载到服务读取的 hub 缓存；下载在服务内跑，Ctrl-C 后继续。裸名会被拒绝；`:tag` 锁定版本 |
 | `nvllm rm NAME` | `ollama rm` | 对**创建的**模型有效；对 HF 缓存模型打印指引（删除 `models--*` 目录） |
 | `nvllm router on\|off\|status` | — | NvLLM 独有：**激活 / 停用 / 查看**决策模型 Router（挑选裁判，可选推荐） |
 | `model: "AutoRouter"` | — | NvLLM 独有：常驻决策模型裁判把该请求路由到最佳本地模型（路由激活后出现） |
@@ -440,7 +476,7 @@ worker（`vllm serve` 子进程）无论 `--host` 如何都绑定 `127.0.0.1`，
 | POST | `/api/show` | Ollama — 模型信息 |
 | POST | `/api/create` | Ollama — 创建虚拟模型（基础 + system + 参数，仅元数据） |
 | POST | `/api/rm` | Ollama — 删除虚拟模型（真实模型：404 + 指引） |
-| POST | `/api/unload` | Ollama — 卸载已加载模型（`nvllm stop`） |
+| POST | `/api/unload` | Ollama — 卸载已加载模型（`nvllm unload`） |
 | POST | `/api/chat`, `/api/generate` | Ollama — 推理（流式 + 非流式） |
 | POST | `/api/embed`, `/api/embeddings` | Ollama — 嵌入 |
 | GET | `/api/router` | 路由状态：`enabled`（实时）+ `configured`（持久化）+ 裁判 + 候选 + 缓存中 `decision_models` |
@@ -503,3 +539,5 @@ nvllm 以 **MIT License** 授权（见 [LICENSE](LICENSE)）。
 - **M16 (0.8.0)** — **常驻服务默认化 + CLI 服务管理**（源于真实使用摩擦：一行安装后服务缺失且无 CLI 途径补救）：裸 `curl|bash` / `install.sh` 默认**安装并启用** systemd 用户服务（`--no-service` 逃生，容器/CI；`--with-service` 保留为兼容空操作）；新增 `nvllm daemon install|status|start|stop|restart|uninstall`（**本地命令**；unit 模板单一事实来源 `nvllm_service/daemon.py`，`install.sh` 委托之；无 systemd 时告警不失败）；`install.json` 的 `service` 字段记录真实结果；未知命令给出 did-you-mean 建议（`nvllm sever` → `serve`——覆盖不在 argparse 子命令表里的特判命令）。+14 测试 → **219 tests green**。✅
 - **M17 (0.8.1)** — 热修：恢复 `nvllm --version`——0.8.0 的 did-you-mean 跑在 argparse 之前，把 `--version` 旗标当未知命令拒绝（rc 2），而 `install.sh` 安装期冒烟测试正是跑它，导致 0.8.0 的安装在写出 symlink / 服务 / `install.json` 之前就中断；现 `--version` / `-V` 与 `--help` 同级在 `main()` 顶层处理。+2 测试 → **221 全绿**。✅
 - **M18 (0.8.2)** — **模型加载失败的快速、可操作反馈**（由 2026-11-06 真实事故驱动：128B 加载 OOM，`vllm serve` 父进程卡在 teardown，请求干等 30 分钟 `load_timeout` 才 502 且只给 "see \<log_path\>"）：就绪等待每轮扫描 worker 日志的**致命启动特征**（`Engine core initialization failed` / `No available memory for the cache blocks` / `Address already in use` / `CUDA out of memory`），命中即 ~1.5s 内失败（父进程存活也照失败）；所有加载失败错误（含 API 502）**携带日志尾部**，原因直接可见；worker 日志**按加载截断**（重试不继承陈旧失败行，顺带修掉测试在真实日志目录留 `acme__*` 残留的问题——`test_workers.py` 以 autouse fixture 把 `NVLLM_LOG_DIR` 指向 `tmp_path`）。另有：`nvllm launch claude` **剥离周边 `ANTHROPIC_MODEL`**——模型名只走 settings.json（自用环境：本会话本身跑在 NvLLM 上，周边已导出该变量，泄漏会致子进程在原生白名单门禁上零请求或静默错模型）。+2 测试 → **223 全绿**。✅
+- **M19 (0.9.0)** — **按需 WebUI + 真实的模型下载**：`nvllm webui start|stop|restart|status` 把单文件控制面板（仪表盘 / 模型 / 拉取 / 镜像站设置 / 实时进度）作为独立进程跑起来（默认 :8024）——**停止时零开销**。`nvllm pull <org>/<name>[:tag]`（对标 Ollama；`--mirror URL` / `--direct`）经新 `hf.py` 引擎从 HuggingFace 下载到服务读取的 hub 缓存；镜像站自动选择先探测官方、再探测镜像（默认含 hf-mirror.com），结果缓存 10 分钟，从不改动 `HF_ENDPOINT`（一份共享 `hf.json`——WebUI 镜像站页签编辑的就是它）。下载跑在常驻服务的任务存储里（同一时刻一个下载，并发拉取返回 409），WebUI 停止、CLI 退出都不影响下载；完成后**原地重扫目录**，`nvllm list` 无需重启即可见新模型。+56 测试（27 test_hf + 25 test_webui + 5 CLI pull，减 1 旧的 pull 拒答测试）→ **279 全绿**。✅
+- **M20 (0.10.0)** — **两套平等的控制界面 + 真正的服务生命周期 + 隔离环境里的 vLLM 引擎**：`nvllm tui`（终端）与 `nvllm webui`（浏览器，现由常驻服务**在自己的端口 8004 直接提供**，:8024 的独立 WebUI 进程已取消）功能完全相同、**没有权限高低**；常驻服务动词 `nvllm start|stop|restart|status`（start = enable + start → 开机自启 + 崩溃自动重启；stop = disable + stop → 同时取消两者；restart = 仅重启 → 自启设置不变），`install.sh` 现在只安装服务单元、不再自动启动（单元用 `Restart=always`），模型卸载改为 `nvllm unload`；新 `engine.py` 把 **vLLM 开源项目文件**拉进 NvLLM 自己的环境（`$NVLLM_HOME/engine` + 专属 venv）并可安装到那里（`pip install -e`），引擎从��不污染系统 Python——TUI、WebUI（「引擎」页签）、CLI（`nvllm engine status|pull`）都能用。+30 测试 → **309 全绿**。✅

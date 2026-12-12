@@ -210,6 +210,136 @@ def cmd_rm(url: str, name: str) -> int:
     return 0
 
 
+def cmd_pull(
+    url: str,
+    model: str,
+    *,
+    mirror: str | None = None,
+    direct: bool = False,
+    poll_interval: float = 1.0,
+    out_fn=None,
+) -> int:
+    """`nvllm pull MODEL` — Ollama-style: start the download in the service and
+    follow its progress until it finishes.
+
+    The download engine runs inside the resident service (it keeps going if the
+    CLI or the WebUI stops), so this command only starts a job and polls the
+    shared job store. ``out_fn``/``poll_interval`` are injectable for tests.
+    """
+    import time as _time
+
+    out_fn = out_fn or (lambda *a, **k: print(*a, **k))
+    require_server(url)
+    body: dict[str, Any] = {"model": model}
+    if mirror:
+        body["mirror"] = mirror
+    if direct:
+        body["direct"] = True
+    job = _post_json(url, "/api/hf/pull", body)
+    repo = job.get("repo") or model
+    out_fn(f"pulling {repo}:{job.get('revision') or 'main'}  "
+           f"(via {job.get('endpoint')}, {job.get('source')})")
+    job_id = str(job.get("id"))
+    last_key = ""
+    while True:
+        data = _get_json(url, f"/api/hf/jobs/{job_id}")
+        status = data.get("status")
+        fdone, ftotal = int(data.get("files_done") or 0), int(data.get("files_total") or 0)
+        bdone, btotal = int(data.get("bytes_done") or 0), int(data.get("bytes_total") or 0)
+        key = f"{fdone}/{ftotal}:{bdone}/{btotal}:{status}"
+        if key != last_key:
+            if status == "running" and ftotal:
+                out_fn(f"  fetching {fdone}/{ftotal} files")
+            elif status == "running" and btotal:
+                secs = float(data.get("seconds") or 0.0) or 1e-6
+                rate = f"{bdone / 1e6 / secs:.1f} MB/s" if bdone else ""
+                out_fn(f"  downloading {human_bytes(bdone)}/{human_bytes(btotal)}  {rate}")
+            last_key = key
+        if status == "done":
+            secs = data.get("seconds") or 0
+            out_fn("success")
+            snap = data.get("snapshot_dir")
+            if snap:
+                out_fn(f"saved to {snap}")
+            out_fn(f"{repo} is now in the local cache — try:  nvllm list   (finished in {secs}s)")
+            return 0
+        if status == "error":
+            print(f"pull failed: {data.get('error') or 'unknown error'}", file=sys.stderr)
+            return 1
+        try:
+            _time.sleep(poll_interval)
+        except KeyboardInterrupt:
+            print("\n(cancelled — the download continues in the service; check it with: nvllm list)",
+                  file=sys.stderr)
+            return 0
+
+
+def cmd_engine(
+    url: str,
+    action: str,
+    *,
+    ref: str | None = None,
+    install: bool = True,
+    poll_interval: float = 1.0,
+    out_fn=None,
+) -> int:
+    """`nvllm engine status|pull` — the vLLM engine inside NvLLM's isolated environment.
+
+    `status` prints what is there (the isolated tree + the installed engine);
+    `pull` fetches the vLLM project files into that tree (and, unless
+    --no-install, installs them into the isolated venv), following the job the
+    service runs in the background.
+    """
+    import time as _time
+
+    out_fn = out_fn or (lambda *a, **k: print(*a, **k))
+    require_server(url)
+    if action == "status":
+        data = _get_json(url, "/api/engine")
+        e = data.get("engine") or {}
+        src = e.get("source") or {}
+        inst = e.get("installed") or {}
+        out_fn(f"engine root:  {e.get('root') or '-'}")
+        out_fn(f"isolated venv: {e.get('venv') or '-'}")
+        if src.get("present"):
+            out_fn(f"vLLM sources: {src.get('path')}  @ {src.get('ref') or '?'}"
+                   + (f" ({src.get('commit')})" if src.get("commit") else ""))
+        else:
+            out_fn("vLLM sources: not pulled yet — try:  nvllm engine pull")
+        out_fn(f"installed vLLM: {inst.get('version') or '-'}"
+               + ("  (in the isolated venv)" if inst.get("isolated") else ""))
+        return 0
+    if action != "pull":
+        print(f"nvllm: unknown engine action '{action}' — use: status | pull", file=sys.stderr)
+        return 2
+    body: dict[str, Any] = {"install": bool(install)}
+    if ref:
+        body["ref"] = ref
+    job = _post_json(url, "/api/engine/pull", body)
+    job_id = str(job.get("id"))
+    out_fn(f"engine pull started ({job_id}): ref={ref or 'default'} install={bool(install)}")
+    last_key = ""
+    while True:
+        data = _get_json(url, f"/api/engine/jobs/{job_id}")
+        status = data.get("status")
+        key = f"{data.get('phase')}:{data.get('progress')}"
+        if key != last_key:
+            out_fn(f"  {data.get('phase')} · {data.get('progress')}")
+            last_key = key
+        if status == "done":
+            out_fn("success")
+            out_fn("引擎就绪 — vLLM 的开源项目文件已在 NvLLM 的隔离环境里")
+            return 0
+        if status == "error":
+            print(f"engine pull failed: {data.get('error') or 'unknown error'}", file=sys.stderr)
+            return 1
+        try:
+            _time.sleep(poll_interval)
+        except KeyboardInterrupt:
+            print("\n(cancelled — the pull continues in the service)", file=sys.stderr)
+            return 0
+
+
 def cmd_route(url: str, text: str) -> int:
     """`nvllm route "text"` — preview which model the router would pick (dry-run).
 

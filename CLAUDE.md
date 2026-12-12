@@ -16,12 +16,16 @@ tarball — that is exactly what the 0.4.0 "self-contained" release got wrong.
 
 ## Running
 
-- Tests (no GPU, no real vLLM needed): `.venv/bin/python -m pytest -q` (223 tests)
+- Tests (no GPU, no real vLLM needed): `.venv/bin/python -m pytest -q` (309 tests)
 - Dev server (default bind `0.0.0.0:8004`): `nvllm serve` or
   `.venv/bin/python -m nvllm_service serve --hf-hub-root <cache>`
 - **Single entry (0.3.0, breaking):** `nvllm` (= `nvllm_service.cli:main`) and
   `python -m nvllm_service` are the same Ollama-style CLI:
-  `serve`/`list`/`run`/`ps`/`stop`/`show`/`launch`/`version`; no args → help.
+  `serve`/`list`/`run`/`ps`/`show`/`launch`/`version`; no args → help.
+  ⚠️ **0.10.0:** `nvllm stop` now **stops the resident service** (the product
+  contract: start/stop/restart/status are the service verbs). Unloading a
+  *model* moved to `nvllm unload MODEL`; `nvllm stop MODEL` prints a pointer
+  to it instead of silently doing the wrong thing.
   The legacy `nvllm-serve` binary was **removed on purpose** (early-stage project;
   no compat layer) — `install.sh` retires old symlinks/units.
 - CLI client commands talk to a running server (default `http://127.0.0.1:8004`,
@@ -68,6 +72,43 @@ tarball — that is exactly what the 0.4.0 "self-contained" release got wrong.
   unparseable files or absent `pyyaml`. `discovery` passes `repo` in. `nvllm router on
   --judge` always overrides. **Do NOT hardcode specific local model names** (NvLLM is a
   general-purpose engine; NVFP4/DGX Spark is one optimization focus, not a cap).
+- `hf.py` — **HuggingFace pull engine (0.9.0):** `parse_ref` (org/name[:tag],
+  bare names rejected), `load_config`/`save_config` (atomic `<state_dir>/hf.json`:
+  `mirror` = auto|direct|<url> + `mirrors` list + `endpoint_cache`),
+  `choose_endpoint` (probe official then mirrors; first reachable wins; 600s
+  cache; nothing reachable → official with an honest error; never touches
+  `HF_ENDPOINT`), `make_progress_class` (tqdm subclass forwarding to the job's
+  progress hook), `download` (huggingface_hub `snapshot_download`, lazy import),
+  `cache_entries`/`remove_from_cache` (the `/api/hf/cache` backing), `PullJob`
+  (+`on_done` hook — main.py re-scans the catalog in place when a pull finishes,
+  so new models appear in `nvllm list` without a restart) and `JobStore` (one
+  download at a time → 409 on a concurrent pull; in-memory, pruned >1h — lives in
+  the resident service, so downloads survive the WebUI/CLI going away).
+- `webui.py` — **the browser control surface (0.10.0):** the page is
+  served by the **resident service itself** (`GET /` → `webui.html`, same
+  port, same origin — no proxy, no second process). The module only holds
+  `page_html()` (reads the single-file page), `webui_url()`/`is_up()` and
+  `cmd_webui()` (`nvllm webui [--open] [--port P]` → print / open the URL).
+  The 0.9.0 "separate WebUI process on :8024" is gone — the WebUI and the TUI
+  are **equal** surfaces (same features), only the interaction differs.
+- `tui.py` — **the terminal control surface (0.10.0):** `run_tui(url, in_fn,
+  out_fn, poll_interval)` — a numbered menu (概览 / 模型 / 下载模型 / 镜像站 /
+  引擎 / 日志 / 服务) over the same `/api/*` endpoints the WebUI uses, plus
+  the local service screen (calls `daemon.service_start/stop/restart`).
+  All HTTP goes through two seams (`_get_json` / `_post_json`) so the tests
+  need no server. ⚠️ the CLI imports it **lazily** (inside the dispatch), so a
+  missing module never breaks the rest of the CLI.
+- `engine.py` — **the vLLM engine inside NvLLM's isolated environment
+  (0.10.0):** `install_root()` (`$NVLLM_HOME`, default `~/.nvllm`),
+  `engine_root()` (`$NVLLM_ENGINE_DIR`, else `<root>/engine`),
+  `engine_source_dir()` (`<root>/engine/vllm`), `isolated_venv()` /
+  `isolated_python()` (`<root>/venv`). `source_state()` / `installed_version()`
+  (a dist-info scan — no import) / `status()` describe what is there;
+  `clone_source()` (shallow git clone of `vllm-project/vllm`, or fetch +
+  checkout when the tree exists) and `_pip_install()` (`pip install -e` into
+  the **isolated** venv — never the system Python) are the two seams the tests
+  monkeypatch. `EngineJob` + `EngineStore` mirror `hf.PullJob` (one at a
+  time → 409 on a concurrent pull).
 - `config.py` — `Settings` dataclass. `hf_hub_root` is a **field** (`Path|None`);
   `hub_root()` is the **method** that applies the default.
   ⚠️ **Call `hub_root()`, not `hf_hub_root()`** — the field is a `Path` (or
@@ -86,6 +127,15 @@ tarball — that is exactly what the 0.4.0 "self-contained" release got wrong.
   `service_port()` = install.json → `$NVLLM_PORT` → 8004. `_record_service()` keeps
   `install.json`'s `service` field honest. `install.sh` delegates here, so the
   template never drifts.
+  **0.10.0 — the resident-service contract:** `service_start()` (enable --now
+  → autostart at boot + auto-restart after a crash), `service_stop()`
+  (disable --now → cancels both), `service_restart()` (restart only → the
+  autostart state is untouched), `service_status_data()` (structured
+  {installed,enabled,active,unit,port,url,root}) and `service_status()`
+  (the `nvllm status` screen). `install()` no longer starts the service —
+  installing and starting are two verbs (`nvllm start` after the install).
+  The unit template uses `Restart=always` (the service must come back after
+  any exit, not only after a failure).
 - `created.py` — `CreatedModel` (name/base/system/options/created_at) +
   `CreatedStore`: the virtual-model store (`created.json`, atomic tmp+rename
   write; `list/get/names/create/delete`). Pure stdlib, independently testable.
@@ -194,6 +244,14 @@ tarball — that is exactly what the 0.4.0 "self-contained" release got wrong.
   created name resolves to its base (virtuals share the base's worker);
   `/v1/messages` enforces the COMPLETION capability like `/api/chat`; a created
   model whose base left the cache is an actionable 404.
+  **The WebUI + engine endpoints (0.10.0):** `GET /` returns the WebUI page
+  (`webui_mod.page_html()`) — the **service serves the page on its own port**
+  (same origin, no proxy); `GET /api/service` returns
+  `{up, version, service{installed,enabled,active,unit,port,url,root},
+  engine{...}}` (the WebUI header + the dashboard); `GET /api/engine`,
+  `GET /api/engine/jobs`, `GET /api/engine/jobs/{id}`, `POST /api/engine/pull`
+  (409 when another engine pull is running) drive the engine panel.
+  `app.state.engine_jobs = engine_mod.EngineStore()`.
 - `forward.py` — Ollama↔OpenAI translation + streaming (OpenAI SSE in, Ollama
   NDJSON out). Keep it worker-agnostic: it only needs a `Worker` exposing
   `base_url`, `name`, and `inflight` (streaming forwards hold `inflight` for the
@@ -236,8 +294,10 @@ tarball — that is exactly what the 0.4.0 "self-contained" release got wrong.
   `nvllm --version`, so the version flag MUST keep working (the 0.8.1 hotfix is
   the cautionary tale: 0.8.0's did-you-mean rejected `--version` → rc 2 → the
   install aborted before the symlink / service / `install.json` were written).
-  `_REFUSALS` holds the polite refusals for `pull`/`push`/`login`/`cp` — **do not
-  implement real download/publish** (models live in the HF cache; that is a
+  `_REFUSALS` holds the polite refusals for `push`/`login`/`cp` only — **`pull` is
+  a real command since 0.9.0** (downloads from HuggingFace into the same hub cache
+  the service already serves from; `hf.py` is the engine, `client.cmd_pull` polls
+  the service's job store). Publishing remains refused (that was the original
   deliberate NvLLM trait). `create` and `rm` are **real subcommands** since 0.4.0:
   `create NAME --from MODEL [--system …] [--temperature …] [--top-p …]
   [--num-predict …]` and `rm NAME` (rm on a non-created model still prints the
@@ -254,7 +314,19 @@ tarball — that is exactly what the 0.4.0 "self-contained" release got wrong.
   (`client.cmd_doctor` → `GET /api/doctor` → one screen: GPU / models / workers /
   router / limits / paths). `run_server` calls `attach_file_logging(s.logs_dir())`
   (rotating handler on the root logger, 10 MB × 3 → `service.log`) **before** the
-  vLLM preflight, so startup logs land in the file too.
+  vLLM preflight, so startup logs land in the file too. **0.9.0:** `webui` is
+  special-cased locally like serve/daemon (`webui.cmd_webui(rest)` —
+  start|stop|restart|status, `--port P`) and `pull MODEL` is a real subparser
+  (`--mirror URL` / `--direct` / `--server` → `client.cmd_pull`).
+  **0.10.0:** the service lifecycle is **special-cased locally** like serve/daemon:
+  `start` → `daemon.service_start()`, `stop` → `daemon.service_stop()`
+  (a model argument prints a pointer to `nvllm unload` — it never silently
+  unloads), `restart` → `daemon.service_restart()`, `status` →
+  `daemon.service_status()`. New subparsers: `unload MODEL`, `tui`
+  (`tui.run_tui(url)` — imported **lazily** inside the dispatch),
+  `engine status|pull` (`--ref`, `--no-install` → `client.cmd_engine`).
+  `webui` is now `webui.cmd_webui(rest)` = print/open the URL (the 0.9.0
+  `webui start|stop|restart|status` verbs are gone — the service owns the page).
 - `client.py` — the Ollama-style client commands (list/ps/show/run/stop/version/
   create/rm/route/router/logs/doctor). Synchronous `httpx` (CLI is a foreground process; no event loop).
   `repl()` takes injectable `in_fn`/`out_fn` so tests script the whole session.
@@ -275,6 +347,16 @@ tarball — that is exactly what the 0.4.0 "self-contained" release got wrong.
   `GET /api/logs` list then tail `service.log`/newest; named → tail it; `-f` →
   `_follow_logs` polls 1 s, prints new lines, re-syncs the tail on window overrun)
   and `cmd_doctor(url)` (one-screen report from `GET /api/doctor`).
+  **0.9.0:** `cmd_pull(url, model, *, mirror, direct)` — Ollama-style: POST
+  `/api/hf/pull`, then poll `GET /api/hf/jobs/{id}` printing `fetching F/T files`
+  (or bytes + MB/s), ending in `success` + the snapshot dir + a
+  "now in the local cache — try: nvllm list" line; Ctrl-C returns 0 and notes
+  the download keeps going in the service (the job store is the source of
+  truth, so the pull survives the CLI exiting — and the WebUI stopping).
+  **0.10.0:** `cmd_engine(url, action, *, ref, install)` — `status` prints the
+  isolated engine picture (root / venv / source ref / installed version),
+  `pull` POSTs `/api/engine/pull` and polls `/api/engine/jobs/{id}` until
+  done (Ctrl-C detaches; the job keeps running in the service).
 - `launch.py` — `nvllm launch`: agent registry (`AGENTS`: claude/codex/qwen/
   gemini/opencode/aider) as pure data (env + args templates with `<base>`/`<model>`/
   `<alias>` placeholders) + shared exec path. Adding an agent = one `Agent(...)` entry.

@@ -27,9 +27,8 @@ _ACTIONS = ("install", "uninstall", "status", "start", "stop", "restart")
 _DAEMON_HELP = """\
 nvllm daemon — manage the systemd *user* service (local command; no server needed)
 
-  nvllm daemon install      write the unit + enable + start
-                            (the default install mode since 0.8.0 — use it to
-                             (re)add the service after a --no-service install)
+  nvllm daemon install      write the unit (0.10.0: it does NOT start
+                            the service — `nvllm start` does that, with autostart)
   nvllm daemon status       installed? enabled? active?
   nvllm daemon start        start the service
   nvllm daemon stop         stop the service
@@ -86,7 +85,7 @@ def render_unit(root: Path, port: int) -> str:
         f"Environment=NVLLM_STATE_DIR={root}/state\n"
         "Environment=NVLLM_WORKER_MAX_JOBS=2\n"
         f"WorkingDirectory={root}\n"
-        "Restart=on-failure\n"
+        "Restart=always\n"
         "RestartSec=5\n"
         "\n"
         "[Install]\n"
@@ -127,7 +126,13 @@ def _require_unit() -> bool:
 
 
 def install(port: int | None = None, root: Path | None = None) -> int:
-    """Write the unit, daemon-reload, enable + start. rc 0 on success."""
+    """Write the unit + daemon-reload. rc 0 on success.
+
+    0.10.0: **installing does not start the service.** The resident-service
+    contract is `nvllm start` (enable + start → autostart at boot + restart
+    after a crash); `nvllm daemon start` starts it without touching the
+    autostart setting.
+    """
     root = root or install_root()
     port = port or service_port(root)
     unit = unit_path()
@@ -136,18 +141,12 @@ def install(port: int | None = None, root: Path | None = None) -> int:
     _say(f"wrote {unit}")
     if not _systemd_available():
         _say("systemctl not found — no systemd here (container/CI?)")
-        _say("start it in the foreground instead:  nvllm serve")
+        _say("run it in the foreground instead:  nvllm serve")
         _record_service(root, False)
         return 1
     _systemctl("daemon-reload")
-    r = _systemctl("enable", "--now", UNIT_NAME)
-    if r.returncode != 0:
-        _say(f"could not enable/start the service: {(r.stderr or r.stdout).strip() or 'unknown systemd error'}")
-        _say("start it in the foreground instead:  nvllm serve")
-        _record_service(root, False)
-        return 1
-    _say(f"systemd user service '{UNIT_NAME}' installed and started (root: {root}, port: {port})")
-    _say(f"   status:  systemctl --user status {UNIT_NAME}")
+    _say(f"systemd user service '{UNIT_NAME}' installed (root: {root}, port: {port})")
+    _say("   start it:  nvllm start        (resident service + autostart at boot)")
     _say("   Tip: 'loginctl enable-linger $USER' keeps it running at boot without a login session.")
     _record_service(root, True)
     return 0
@@ -208,6 +207,124 @@ def _verb(verb: str) -> int:
     past = {"start": "started", "stop": "stopped", "restart": "restarted"}[verb]
     _say(f"nvllm service {past}")
     return 0
+
+
+# ---- top-level service lifecycle (0.10.0) -------------------------------------
+#
+# The user-facing contract (one command, one meaning):
+#
+#   nvllm start    -> enable + start  -> runs as a resident service, restarts
+#                     itself after a crash, and comes back at boot.
+#   nvllm stop     -> disable + stop  -> cancels the auto-restart *and* the
+#                     boot autostart, until "nvllm start" is issued again.
+#   nvllm restart  -> restart only    -> the resident-service settings
+#                     (autostart + auto-restart) are NOT touched.
+#
+# "systemctl --user enable --now" / "disable --now" / "restart" map 1:1 onto
+# those three verbs, so the semantics are systemd's, not ours.
+
+
+def _ensure_unit(port: int | None = None) -> bool:
+    """Make sure the unit file exists (write it if missing). True on success."""
+    unit = unit_path()
+    root = install_root()
+    port = port or service_port(root)
+    if unit.exists():
+        return True
+    try:
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_text(render_unit(root, port), encoding="utf-8")
+    except OSError as e:
+        _say(f"cannot write the unit file ({e})")
+        return False
+    _say(f"wrote {unit}")
+    _systemctl("daemon-reload")
+    return True
+
+
+def service_start(port: int | None = None) -> int:
+    """`nvllm start` — enable + start (autostart at boot, auto-restart on crash)."""
+    if not _systemd_available():
+        _say("systemctl not found — no systemd here (container/CI?)")
+        _say("run the service in the foreground instead:  nvllm serve")
+        return 1
+    if not _ensure_unit(port):
+        return 1
+    r = _systemctl("enable", "--now", UNIT_NAME)
+    if r.returncode != 0:
+        _say(f"could not enable/start the service: {(r.stderr or r.stdout).strip() or 'unknown systemd error'}")
+        return 1
+    _say(f"nvllm service started (autostart enabled) — http://127.0.0.1:{service_port()}")
+    return 0
+
+
+def service_stop() -> int:
+    """`nvllm stop` — disable + stop (cancels autostart and auto-restart)."""
+    if not _systemd_available():
+        _say("systemctl not found — no systemd here (container/CI?)")
+        return 1
+    if not unit_path().exists():
+        _say("no systemd user service installed — nothing to stop")
+        return 1
+    r = _systemctl("disable", "--now", UNIT_NAME)
+    if r.returncode != 0:
+        _say(f"could not disable/stop the service: {(r.stderr or r.stdout).strip() or 'unknown systemd error'}")
+        return 1
+    _say("nvllm service stopped (autostart disabled — run 'nvllm start' to bring it back)")
+    return 0
+
+
+def service_restart() -> int:
+    """`nvllm restart` — restart only; autostart / auto-restart are untouched."""
+    if not _systemd_available():
+        _say("systemctl not found — no systemd here (container/CI?)")
+        return 1
+    if not unit_path().exists():
+        _say("no systemd user service installed — nothing to restart")
+        return 1
+    r = _systemctl("restart", UNIT_NAME)
+    if r.returncode != 0:
+        _say(f"could not restart the service: {(r.stderr or r.stdout).strip() or 'unknown systemd error'}")
+        return 1
+    _say("nvllm service restarted (autostart / auto-restart unchanged)")
+    return 0
+
+
+def service_status_data() -> dict:
+    """Structured lifecycle state (read-only; never raises)."""
+    unit = unit_path()
+    root = install_root()
+    port = service_port(root)
+    installed = unit.exists()
+    enabled = active = False
+    if _systemd_available() and installed:
+        enabled = _systemctl("is-enabled", UNIT_NAME).stdout.strip() == "enabled"
+        active = _systemctl("is-active", UNIT_NAME).stdout.strip() == "active"
+    return {
+        "installed": installed,
+        "enabled": enabled,
+        "active": active,
+        "unit": str(unit),
+        "port": port,
+        "url": f"http://127.0.0.1:{port}",
+        "root": str(root),
+    }
+
+
+def service_status() -> int:
+    """`nvllm status` — installed? enabled? active? where?"""
+    d = service_status_data()
+    print(f"nvllm: {d['root']}")
+    print(f"  unit:     {d['unit']} ({'installed' if d['installed'] else 'not installed'})")
+    print(f"  enabled:  {'yes' if d['enabled'] else 'no'}"
+          + ("  (autostart at boot)" if d["enabled"] else "  (no boot autostart)"))
+    print(f"  active:   {'yes' if d['active'] else 'no'}")
+    print(f"  url:      {d['url']}   (WebUI + API)")
+    if d["active"]:
+        print("  -> 界面:  nvllm tui   /   " + d["url"])
+    else:
+        print("  -> 启动:  nvllm start")
+    return 0 if d["active"] else 1
 
 
 def cmd_daemon(argv: list[str]) -> int:

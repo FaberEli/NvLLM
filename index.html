@@ -283,7 +283,9 @@
 <header class="hero">
   <div class="wrap">
     <div class="chips">
-      <span class="chip"><b>v0.8.2</b> 已发布</span>
+      <span class="chip"><b>v0.10.0</b> 已发布</span>
+      <span class="chip">TUI + WebUI · 平等双界面</span>
+      <span class="chip">按需 WebUI · 零开销</span>
       <span class="chip">DGX Spark · GB10</span>
       <span class="chip">NVFP4 全速</span>
       <span class="chip">MIT</span>
@@ -297,7 +299,7 @@
     </p>
     <div class="rowbtns">
       <a class="btn primary" href="https://github.com/FaberEli/NvLLM">GitHub 仓库</a>
-      <a class="btn" href="https://github.com/FaberEli/NvLLM/releases/tag/0.8.2">Release 0.8.2</a>
+      <a class="btn" href="https://github.com/FaberEli/NvLLM/releases/tag/0.10.0">Release 0.10.0</a>
       <a class="btn" href="#live">在线实测 ↓</a>
     </div>
     <div class="oneline">
@@ -353,7 +355,7 @@ nvidia/Nemotron-Nano-9B-v2-NVFP4           9c0d1e2f     6.1 GB    5 days ago</sp
 <!-- ================= 功能全景 ================= -->
 <section id="features">
   <h2><span class="no">02</span>功能全景</h2>
-  <p class="lede">v0.8.2 的完整能力面——每一条都有测试覆盖（<span id="testcount-features">223</span> tests）或 E2E 验证。</p>
+  <p class="lede">v0.10.0 的完整能力面——每一条都有测试覆盖（<span id="testcount-features">309</span> tests）或 E2E 验证。</p>
   <div class="grid">
     <div class="card reveal"><div class="ico">🖥️</div><h4>Ollama 风格 CLI</h4><p><code>serve / list / show / run / ps / stop / version / create / rm / launch</code>，<code>run</code> 支持一次性提问与交互式 REPL。</p></div>
     <div class="card reveal"><div class="ico">🔌</div><h4>三协议网关</h4><p>Ollama ↔ OpenAI 双向翻译，Anthropic Messages API 原生翻译，SSE / NDJSON 流式全通。</p></div>
@@ -366,6 +368,11 @@ nvidia/Nemotron-Nano-9B-v2-NVFP4           9c0d1e2f     6.1 GB    5 days ago</sp
     <div class="card reveal"><div class="ico">🔭</div><h4>可观测性 logs / doctor</h4><p><b>0.7.0：</b>逐请求日志（requested → resolved 模型、状态码、时延，4xx/5xx 分级）写入滚动 <code>service.log</code>；<code>nvllm logs</code> 列表 / 尾部 / <code>-f</code> 跟随；<code>nvllm doctor</code> 一眼健康检查——GPU、模型、worker、Router、路径。</p></div>
     <div class="card reveal"><div class="ico">🛠️</div><h4>常驻服务默认 + daemon 管理</h4><p><b>0.8.0：</b>一行安装 / <code>install.sh</code> 默认<b>安装并启用</b> systemd 用户服务（NvLLM 本就是常驻服务；<code>--no-service</code> 退出，如容器/CI）；<code>nvllm daemon install|status|start|stop|restart|uninstall</code> 直接在 CLI 管理服务（本地命令、无需服务在跑）；unit 模板单一事实来源（<code>daemon.py</code>，install.sh 委托）；未知命令给拼写建议（<code>nvllm sever</code> → did you mean <code>serve</code>）。</p></div>
     <div class="card reveal"><div class="ico">🚑</div><h4>加载失败快速反馈</h4><p><b>0.8.2：</b>模型加载失败（OOM / 端口占用 / 引擎核心崩溃）~1.5 秒内失败——即使 <code>vllm serve</code> 父进程卡在 teardown 也不干等 30 分钟 <code>load_timeout</code>；所有加载失败错误（含 API 502）<b>携带 worker 日志尾部</b>，原因直接可见；worker 日志按加载截断，重试不继承陈旧失败行。</p></div>
+    <div class="card reveal"><div class="ico">🖥️</div><h4>TUI + WebUI：平等双界面</h4><p><b>0.10.0：</b><code>nvllm tui</code>（终端）与 <code>nvllm webui</code>（浏览器）功能<b>完全相同</b>——仪表盘 / 模型 / 拉取 / 镜像站 / 引擎 / 日志——<b>只有交互方式不同，没有权限高低</b>。WebUI 由常驻服务<b>在自己的端口 8004 直接提供</b>（同源、无代理、无第二个进程）。</p></div>
+    <div class="card reveal"><div class="ico">🔁</div><h4>常驻服务生命周期</h4><p><b>0.10.0：</b><code>nvllm start</code>（enable + start → 开机自启 + 崩溃自动重启）、<code>nvllm stop</code>（disable + stop → 同时取消两者）、<code>nvllm restart</code>（仅重启，<b>不动</b>自启设置）、<code>nvllm status</code>；安装与启动分成两个动作——<code>install.sh</code> 只装服务单元，<code>nvllm start</code> 拉起它。模型卸载改为 <code>nvllm unload</code>。</p></div>
+    <div class="card reveal"><div class="ico">🔧</div><h4>隔离环境里的 vLLM 引擎</h4><p><b>0.10.0：</b>在 TUI / WebUI / CLI 里都能把 <b>vLLM 的开源项目文件</b>拉进 NvLLM 自己的环境（<code>$NVLLM_HOME/engine</code> + 专属 venv）并安装到那里——<b>驱动模型的引擎从��不污染系统 Python</b>；<code>nvllm engine status|pull</code> 同源操作。</p></div>
+    <div class="card reveal"><div class="ico">🌐</div><h4>镜像站</h4><p><b>0.9.0：</b>镜像站配置：自动选择（先探测官方、再探测 hf-mirror.com 等，结果缓存 10 分钟）/ 指定 / 直连，配置与 CLI 共享一份 <code>hf.json</code>，从不改动 <code>HF_ENDPOINT</code>。</p></div>
+    <div class="card reveal"><div class="ico">⬇️</div><h4>pull：真实下载对标 Ollama</h4><p><b>0.9.0：</b><code>nvllm pull &lt;org/&gt;/&lt;name&gt;[:tag]</code>（<code>--mirror URL</code> / <code>--direct</code>）从 HuggingFace 下载到服务读取的 hub 缓存；下载跑在<b>常驻服务</b>的任务存储里——WebUI 关掉、CLI 退出（Ctrl-C）都不影响下载，完成后<b>原地重扫</b>，<code>nvllm list</code> 无需重启即可见；同一时刻一个下载（并发拉取 409）。</p></div>
   </div>
 </section>
 
@@ -467,9 +474,88 @@ meta-llama/Llama-3.1-8B-Instruct-NVFP4     a1b2c3d4     4.9 GB    100% GPU     5
 <span class="o">unloaded 'meta-llama/Llama-3.1-8B-Instruct-NVFP4'</span>
 
 <span class="p">$</span> <span>nvllm version</span>
-<span class="o">nvllm 0.8.2</span>
-<span class="o">server  nvllm-serve 0.8.2 @ http://127.0.0.1:8004</span></pre>
+<span class="o">nvllm 0.10.0</span>
+<span class="o">server  nvllm-serve 0.10.0 @ http://127.0.0.1:8004</span></pre>
   </div>
+  <h3>常驻服务 + TUI/WebUI + pull 下载</h3>
+  <div class="term">
+    <div class="bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="title">bash — nvllm webui / nvllm pull</span><button class="copy">复制</button></div>
+    <pre><span class="p">$</span> <span>nvllm start</span>
+<span class="o">nvllm: service started (autostart enabled) — http://127.0.0.1:8004</span>
+<span class="c"># 开机自启 + 崩溃自动重启（unit 里 Restart=always）</span>
+
+<span class="p">$</span> <span>nvllm status</span>
+<span class="o">nvllm: /home/eli/.nvllm</span>
+<span class="o">  unit:     /home/eli/.config/systemd/user/nvllm.service (installed)</span>
+<span class="o">  enabled:  yes  (autostart at boot)</span>
+<span class="o">  active:   yes</span>
+<span class="o">  url:      http://127.0.0.1:8004   (WebUI + API)</span>
+
+<span class="c"># 两套平等的控制界面——功能相同，只是交互方式不同</span>
+<span class="p">$</span> <span>nvllm tui</span>
+<span class="o">NvLLM TUI — 终端控制界面</span>
+<span class="o">  1) 概览        服务 / 模型 / GPU 快照</span>
+<span class="o">  2) 模型        列表 · 详情 · 卸载</span>
+<span class="o">  3) 下载模型    从 HuggingFace 拉取（自动选镜像）</span>
+<span class="o">  4) 镜像站      自动 / 指定 / 直连 · 探测</span>
+<span class="o">  5) 引擎        vLLM 源码与隔离环境</span>
+<span class="o">  6) 日志        列出 · 尾部</span>
+<span class="o">  7) 服务        常驻服务 start / stop / restart / status</span>
+<span class="o">  0) 退出</span>
+
+<span class="p">$</span> <span>nvllm webui</span>
+<span class="o">nvllm WebUI: http://127.0.0.1:8004/</span>
+<span class="o">  服务已就绪 — 浏览器打开上面的地址即可。</span>
+
+<span class="c"># 停止服务：同时取消开机自启与崩溃自动重启</span>
+<span class="p">$</span> <span>nvllm stop</span>
+<span class="o">nvllm: service stopped (autostart disabled — run 'nvllm start' to bring it back)</span>
+
+<span class="c"># pull 对标 Ollama：裸名被拒，org/name 必选，:tag 锁定版本</span>
+<span class="p">$</span> <span>nvllm pull hf-internal-testing/tiny-random-gpt2</span>
+<span class="o">pulling hf-internal-testing/tiny-random-gpt2:main  (via https://hf-mirror.com, auto)</span>
+<span class="o">  fetching 8/10 files</span>
+<span class="o">  fetching 9/10 files</span>
+<span class="o">success</span>
+<span class="o">saved to ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-gpt2/snapshots/…</span>
+<span class="o">hf-internal-testing/tiny-random-gpt2 is now in the local cache — try:  nvllm list   (finished in 20.9s)</span>
+
+<span class="c"># 下载跑在常驻服务里：Ctrl-C 只是断开跟随，任务继续；完成后原地重扫，list 立即可见</span>
+<span class="p">$</span> <span>nvllm list</span>
+<span class="o">NAME                                    ID            SIZE    MODIFIED
+hf-internal-testing/tiny-random-gpt2:main  71034c5d    4.0 MB  18s ago</span>
+
+<span class="c"># 指定镜像 / 直连官方（镜像站自动选择：先探测官方、再探测 hf-mirror.com 等，缓存 10 分钟）</span>
+<span class="p">$</span> <span>nvllm pull Qwen/Qwen3-4B-NVFP4 --mirror https://hf-mirror.com</span>
+<span class="p">$</span> <span>nvllm pull Qwen/Qwen3-4B-NVFP4 --direct</span></pre>
+  </div>
+
+  <div class="callout">
+    <b>引擎（隔离环境）：</b>TUI 的「引擎」页签、WebUI 的「引擎」页签与 CLI 的 <code>nvllm engine pull</code> 拉的是同一份东西——vLLM 的开源项目文件进 <code>$NVLLM_HOME/engine</code>，可选 <code>pip install -e</code> 装进 NvLLM 专属 venv：<b>引擎全程待在 NvLLM 自己的沙箱里，不碰系统环境</b>。
+  </div>
+
+  <div class="term">
+    <div class="bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span><span class="title">bash — nvllm engine</span><button class="copy">复制</button></div>
+    <pre><span class="p">$</span> <span>nvllm engine status</span>
+<span class="o">engine root:  /home/eli/.nvllm/engine</span>
+<span class="o">isolated venv: /home/eli/.nvllm/venv</span>
+<span class="o">vLLM sources: not pulled yet — try:  nvllm engine pull</span>
+<span class="o">installed vLLM: 0.31.0  (in the isolated venv)</span>
+
+<span class="c"># 拉取 vLLM 开源项目文件（--no-install 只取源码，不安装）</span>
+<span class="p">$</span> <span>nvllm engine pull --ref v0.11.0</span>
+<span class="o">engine pull started (engine-1): ref=v0.11.0 install=True</span>
+<span class="o">  clone · 拉取 vLLM 源码 → /home/eli/.nvllm/engine/vllm</span>
+<span class="o">success</span>
+<span class="o">引擎就绪 — vLLM 的开源项目文件已在 NvLLM 的隔离环境里</span></pre>
+  </div>
+
+  <div class="callout">
+    <b>镜像站：</b>WebUI 的「镜像站」页签与 CLI 共享同一份配置（<code>hf.json</code>）——自动选择 / 指定镜像 / 直连官方；
+    自动模式先探测官方、再探测你添加的镜像（默认含 <code>hf-mirror.com</code>），首个可达者胜出，结果缓存 10 分钟；
+    全程<b>不改动 <code>HF_ENDPOINT</code></b>，也不影响已下载缓存的复用。
+  </div>
+
 </section>
 
 <!-- ================= API ================= -->
@@ -554,7 +640,7 @@ acme_Qwen3-8B-NVFP4_main.log     2.1 MiB  2026-10-31 20:58:44</span>
 <span class="p">$</span> <span>nvllm logs -f                            <span class="c"># 实时跟随（Ctrl-C 退出）</span></span>
 
 <span class="p">$</span> <span>nvllm doctor                           <span class="c"># 健康检查：GPU / 模型 / worker / Router / 路径</span></span>
-<span class="o">nvllm 0.8.2 @ http://127.0.0.1:8004
+<span class="o">nvllm 0.10.0 @ http://127.0.0.1:8004
 gpu: NVIDIA GB10 (memory N/A — unified)
 models: 4 cached (3 servable, 1 decision) · loaded: acme/TinyLM:main
 workers: [acme/TinyLM:main] ready  pid=9999  port=8011
@@ -576,6 +662,8 @@ cache: ~/.cache/huggingface  logs: ~/.local/share/nvllm-serve/logs</span></pre>
         <div class="box"><b>OpenAI SDK</b>LangChain 等</div>
         <div class="box"><b>Claude Code</b>nvllm launch claude</div>
         <div class="box"><b>浏览器 / 本页面</b>在线实测面板</div>
+        <div class="box"><b>WebUI（0.10.0）</b>:8004 上的浏览器界面，与 TUI 功能对等</div>
+        <div class="box"><b>TUI（0.10.0）</b>终端界面 <code>nvllm tui</code>，与 WebUI 功能对等</div>
       </div>
     </div>
     <div class="arrow">↓ HTTP :8004（Ollama / OpenAI / Anthropic 三协议）↓</div>
@@ -586,6 +674,8 @@ cache: ~/.cache/huggingface  logs: ~/.local/share/nvllm-serve/logs</span></pre>
         <div class="box core"><b>协议翻译</b>Ollama ↔ OpenAI ↔ Anthropic，含流式</div>
         <div class="box core"><b>Router</b>决策模型 judge 选模型（auto），常驻</div>
         <div class="box core"><b>created store</b>虚拟模型（system + 参数，无权重）</div>
+        <div class="box core"><b>hf 任务存储</b>pull 下载引擎（镜像自动选择，常驻——WebUI 停止也不断）</div>
+        <div class="box core"><b>engine 任务存储</b>vLLM 源码拉取（装进 NvLLM 自己的隔离 venv）</div>
       </div>
     </div>
     <div class="arrow">↓ 127.0.0.1 临时端口（OpenAI 原生协议）↓</div>
@@ -684,6 +774,8 @@ cache: ~/.cache/huggingface  logs: ~/.local/share/nvllm-serve/logs</span></pre>
     <div class="item reveal"><span class="m">M16</span> <span class="t">常驻服务默认 + daemon 命令 + 0.8.0</span><span class="d"> — 一行安装默认<b>安装并启用</b> systemd 用户服务（<code>--no-service</code> 逃生、<code>--with-service</code> 兼容空操作）；<code>nvllm daemon install|status|start|stop|restart|uninstall</code>（本地命令；unit 模板单一事实来源 <code>daemon.py</code>，install.sh 委托；无 systemd 告警不失败）；<code>install.json</code> 记录真实服务状态；未知命令 did-you-mean（<code>nvllm sever</code> → <code>serve</code>）；219 tests</span></div>
     <div class="item reveal"><span class="m">M17</span> <span class="t">0.8.1 热修：恢复 nvllm --version</span><span class="d"> — 0.8.0 的 did-you-mean 跑在 argparse 之前，把 <code>nvllm --version</code> 旗标当未知命令拒绝（rc 2）；而 <code>install.sh</code> 安装期冒烟测试正是跑它，导致 0.8.0 的安装在写出 symlink / 服务 / <code>install.json</code> 之前就中断。现 <code>--version</code>/<code>-V</code> 与 <code>--help</code> 同级在 <code>main()</code> 顶层处理，版本旗标恢复可用、安装完整跑完。+2 测试 → 221 全绿</span></div>
     <div class="item reveal"><span class="m">M18</span> <span class="t">加载失败快速反馈 + 0.8.2</span><span class="d"> — 由 2026-11-06 真实事故驱动（128B 加载 OOM、父进程卡 teardown、请求干等 30 分钟 <code>load_timeout</code> 才 502 且只给 "see &lt;log_path&gt;"）：就绪等待每轮扫描 worker 日志<b>致命启动特征</b>（引擎核心崩溃 / KV 缓存 OOM / 端口占用 / CUDA OOM），命中即 ~1.5s 内失败（父进程存活也照失败）；所有加载失败错误（含 API 502）<b>携带日志尾部</b>，原因直接可见；worker 日志<b>按加载截断</b>（重试不继承陈旧失败行；顺带修掉测试在真实日志目录留 <code>acme__*</code> 残留——<code>NVLLM_LOG_DIR</code>→<code>tmp_path</code>）。另有：<code>nvllm launch claude</code> <b>剥离周边 <code>ANTHROPIC_MODEL</code></b>——模型名只走 settings.json（自用环境：本会话本身跑在 NvLLM 上，周边已导出该变量，泄漏会致子进程在原生白名单门禁上零请求或静默错模型）。+2 测试 → 223 全绿</span></div>
+    <div class="item reveal"><span class="m">M19</span> <span class="t">按需 WebUI + pull 真实下载 + 0.9.0</span><span class="d"> — <code>nvllm webui start|stop|restart|status</code>（单文件控制面板：仪表盘 / 模型 / 拉取 / 镜像站 / 实时进度；独立进程默认 :8024，<b>停止时零开销</b>；systemd 用户单元 + 无 systemd 时 detached 进程兜底）；<code>nvllm pull &lt;org/&gt;/&lt;name&gt;[:tag]</code> 对标 Ollama（<code>--mirror URL</code> / <code>--direct</code>），新 <code>hf.py</code> 引擎从 HuggingFace 下载到服务读取的 hub 缓存——镜像站自动选择（官方 → 镜像探测、缓存 10 分钟、不动 <code>HF_ENDPOINT</code>；CLI 与 WebUI 共享一份 <code>hf.json</code>）；下载跑在常驻服务任务存储（同一时刻一个、并发 409），WebUI 停止 / CLI Ctrl-C 都不中断，完成后<b>原地重扫目录</b>，<code>nvllm list</code> 免重启可见。+56 测试 → 279 全绿</span></div>
+    <div class="item reveal"><span class="m">M20</span> <span class="t">TUI + WebUI 平等双界面 + 服务生命周期 + 隔离引擎 + 0.10.0</span><span class="d"> — <code>nvllm tui</code>（终端）与 <code>nvllm webui</code>（浏览器）功能<b>完全对等</b>（仪表盘 / 模型 / 拉取 / 镜像站 / 引擎 / 日志），<b>没有权限高低</b>；WebUI 改由常驻服务<b>在自己的端口 8004 直接提供</b>（同源、无代理、无第二进程，:8024 的独立进程取消）；常驻服务动词 <code>nvllm start|stop|restart|status</code>（start = enable + start → 开机自启 + 崩溃自动重启；stop = disable + stop → 同时取消两者；restart = 仅重启 → 自启设置不变），<code>install.sh</code> 只装单元不自动启动（unit 改 <code>Restart=always</code>），模型卸载改为 <code>nvllm unload</code>；新 <code>engine.py</code> 把 <b>vLLM 开源项目文件</b>拉进 NvLLM 自己的环境（<code>$NVLLM_HOME/engine</code> + 专属 venv）并可 <code>pip install -e</code> 装进去——<b>引擎从��不污染系统 Python</b>，TUI / WebUI / CLI 三处同源。+30 测试 → 309 全绿</span></div>
   </div>
   <p class="lede" style="margin-top:6px">
     <b>发行说明（0.6.0，Ollama 式）：</b>tarball 只是几 MB 的<b>纯 NvLLM 源码 + 安装器</b>（单 GitHub 资产、<b>不分卷</b>），
@@ -700,11 +792,11 @@ cache: ~/.cache/huggingface  logs: ~/.local/share/nvllm-serve/logs</span></pre>
     <div class="links">
       <a href="https://FaberEli.github.io/NvLLM/">演示报告线上版</a>
       <a href="https://github.com/FaberEli/NvLLM">github.com/FaberEli/NvLLM</a>
-      <a href="https://github.com/FaberEli/NvLLM/releases/tag/0.8.2">Release 0.8.2</a>
+      <a href="https://github.com/FaberEli/NvLLM/releases/tag/0.10.0">Release 0.10.0</a>
       <a href="https://github.com/FaberEli/NvLLM/blob/main/README.md">README</a>
       <a href="https://github.com/FaberEli/NvLLM/blob/main/README.zh-CN.md">中文 README</a>
     </div>
-    NvLLM v0.8.2 · MIT · 本页面为单文件（无外部依赖、可离线打开），随仓库版本同步更新。
+    NvLLM v0.10.0 · MIT · 本页面为单文件（无外部依赖、可离线打开），随仓库版本同步更新。
     <div style="margin-top:8px">一行安装：<code>curl -fsSL https://raw.githubusercontent.com/FaberEli/NvLLM/main/scripts/bootstrap.sh | bash</code></div>
   </div>
 </footer>

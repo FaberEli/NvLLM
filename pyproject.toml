@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nvllm-serve"
-version = "0.8.2"
-description = "Ollama-style resident inference service backed by vLLM (HF-cache model discovery, fixed port, model management, opt-in decision-model auto-routing with AutoRouter, Ollama-style CLI)"
+version = "0.10.0"
+description = "Ollama-style resident inference service backed by vLLM (HF-cache model discovery, opt-in WebUI, HuggingFace pull with mirror auto-selection, opt-in decision-model auto-routing with AutoRouter, Ollama-style CLI)"
 license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = [
@@ -16,6 +16,9 @@ dependencies = [
     # parses the decision models' model_router.yaml (read_decision_info). Pure
     # Python; its absence is tolerated (detection degrades to file-presence).
     "pyyaml>=6.0",
+    # the `nvllm pull` download engine (the same library the HF CLI uses);
+    # imported lazily inside hf.py so module import stays cheap.
+    "huggingface_hub>=0.34",
 ]
 
 [project.optional-dependencies]
@@ -26,6 +29,11 @@ nvllm = "nvllm_service.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["nvllm_service*"]
+
+# The WebUI page is a DATA file inside the package: without this it is not
+# shipped in the wheel and the installed service has no UI to serve.
+[tool.setuptools.package-data]
+nvllm_service = ["webui.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

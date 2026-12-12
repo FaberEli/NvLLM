@@ -15,7 +15,7 @@ import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from . import __version__, client, daemon, launch
+from . import __version__, client, daemon, launch, webui
 from .config import Settings
 from .main import create_app
 
@@ -118,19 +118,11 @@ def run_server(argv: list[str] | None = None, prog: str = "nvllm serve") -> int:
     return 0
 
 
-# Ollama muscle-memory commands we deliberately do NOT implement: NvLLM neither
-# downloads nor deletes models — they live in the local HuggingFace cache.
-# (`create`/`rm` ARE implemented now, for *virtual* models over cache models.)
+# Ollama muscle-memory commands we deliberately do NOT implement: NvLLM has no
+# model registry (`pull` IS implemented since 0.9.0 — it downloads from HuggingFace
+# (or a configured mirror) into the local cache). `create`/`rm` are implemented
+# for *virtual* models over cache models.
 _REFUSALS: dict[str, str] = {
-    "pull": (
-        "nvllm does not download models.\n"
-        "\n"
-        "Models are discovered from your local HuggingFace cache — add one there\n"
-        "and it will appear in `nvllm list`, e.g.:\n"
-        "\n"
-        "    pip install -U 'huggingface_hub[cli]'\n"
-        "    hf download <org>/<name>\n"
-    ),
     "push": (
         "nvllm has no model registry. To publish a model, use the HuggingFace\n"
         "Hub CLI:  hf upload <local-dir> <org>/<name>\n"
@@ -149,9 +141,11 @@ _REFUSALS: dict[str, str] = {
 # main()'s special cases (serve/daemon/help) + _build_parser()'s subparsers.
 _COMMANDS = (
     "serve", "daemon", "help",
-    "list", "ls", "ps", "show", "run", "create", "rm",
-    "route", "router", "launch", "stop", "logs", "doctor", "version",
-    "pull", "push", "login", "cp",  # _REFUSALS above (print guidance)
+    "start", "stop", "restart", "status",  # resident service lifecycle (0.10.0)
+    "tui", "webui", "engine",
+    "list", "ls", "ps", "show", "run", "create", "rm", "pull", "unload",
+    "route", "router", "launch", "logs", "doctor", "version",
+    "push", "login", "cp",  # _REFUSALS above (print guidance)
 )
 
 _TOP_HELP = f"""\
@@ -159,11 +153,21 @@ NvLLM — Ollama-style CLI for models in your local HuggingFace cache
 (backend: vLLM workers managed by the nvllm server)
 
 Usage:
+  nvllm start                 start the resident service (autostart at boot +
+                              auto-restart after a crash)
+  nvllm stop                  stop the resident service (also cancels autostart
+                              and auto-restart)
+  nvllm restart               restart the resident service (autostart unchanged)
+  nvllm status                service state: installed / enabled / active / URL
+  nvllm tui                   the terminal control interface (same features as the WebUI)
+  nvllm webui [--open]        the browser control interface — on the service port (8004)
+  nvllm engine status|pull    the vLLM engine inside NvLLM's isolated environment
   nvllm serve [flags]         start the server in the foreground (see `nvllm serve --help`)
   nvllm daemon <action>       manage the systemd user service: install | status |
                               start | stop | restart | uninstall
                               (installed by default since 0.8.0 — `nvllm daemon help`)
   nvllm list [PREFIX]         list models found in the HF cache
+  nvllm pull MODEL            download a model from HuggingFace (or a configured mirror)
   nvllm run MODEL [PROMPT]    chat with a model — one-shot, or an interactive REPL
   nvllm create NAME --from MODEL [--system "..."]   virtual model over a cache model
   nvllm rm NAME               delete a created (virtual) model (cache models are never deleted)
@@ -171,16 +175,17 @@ Usage:
   nvllm route TEXT            preview which model 'auto' would route to (dry-run; runs only the judge)
   nvllm launch [AGENT] [EXTRA]  start an agent CLI (claude/codex/…) on the local service
   nvllm ps                    show loaded (resident) models
-  nvllm stop MODEL            unload a model
+  nvllm unload MODEL          unload a model (nvllm stop now stops the *service*)
   nvllm show MODEL            show model details
   nvllm version               show CLI and server versions
   nvllm help                  show this help
 
-Models: nvllm does NOT download models. It serves what is already in your local
-HuggingFace cache (default: ~/.cache/huggingface/hub). To add a model:
-    pip install -U 'huggingface_hub[cli]'
-    hf download <org>/<name>
-…then it shows up in `nvllm list`.
+Models: `nvllm pull <org>/<name>` downloads from HuggingFace into your local
+HuggingFace cache (default: ~/.cache/huggingface/hub) — with automatic mirror
+selection when mirrors are configured (the WebUI and the CLI share one
+`hf.json`). Once the download finishes the model appears in `nvllm list`
+without a service restart; a bare name (no org/) is rejected, use `:tag`
+to pin a revision.
 
 Launching agents: `nvllm launch claude -p "hello"` runs Claude Code against the
 local models (Anthropic API served at /v1/messages); codex/qwen/gemini/opencode/
@@ -194,6 +199,15 @@ resident and a new model option "AutoRouter" appears; send model "AutoRouter" (o
 status` / `off` show/clear it. (A judge can also be set per-run with
 `--router-judge`; the default backend is vLLM + logprob scoring.) Preview a
 decision without consuming a backend model: `nvllm route "your text"`.
+
+Engine: the vLLM project files live in NvLLM's own isolated environment
+(<NVLLM_HOME>/engine + <NVLLM_HOME>/venv) — never in the system Python.
+`nvllm engine pull` (or the 引擎 tab in the TUI / WebUI) fetches them and can
+install them into that venv; `nvllm engine status` shows what is there.
+
+Control surfaces: `nvllm tui` (terminal) and `nvllm webui` (browser, on the
+service port) offer the same features — dashboard, models, model pull, mirror
+settings, the engine and the logs. Neither is privileged over the other.
 
 Environment: NVLLM_SERVER — server URL (default {client.DEFAULT_URL})
 """
@@ -242,6 +256,12 @@ def _build_parser() -> argparse.ArgumentParser:
     rm.add_argument("name")
     rm.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
 
+    pl = sub.add_parser("pull", help="download a model from HuggingFace (or a configured mirror) into the local cache")
+    pl.add_argument("model", help="org/name (optionally :tag), e.g. nvidia/Qwen3-8B-NVFP4")
+    pl.add_argument("--mirror", default=None, metavar="URL", help="force a specific Hub endpoint (overrides the mirror config)")
+    pl.add_argument("--direct", action="store_true", help="force the official endpoint https://huggingface.co (skip mirrors)")
+    pl.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
+
     rt = sub.add_parser("route", help="preview which model 'auto' would route to for a text (dry-run; runs only the judge)")
     rt.add_argument("text", help="the request text to route")
     rt.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
@@ -262,9 +282,18 @@ def _build_parser() -> argparse.ArgumentParser:
     la.add_argument("extra", nargs=argparse.REMAINDER, help="arguments passed through to the agent (nvllm flags go BEFORE the agent name)")
     la.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
 
-    st = sub.add_parser("stop", help="unload a loaded model")
-    st.add_argument("model")
-    st.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
+    ul = sub.add_parser("unload", help="unload a loaded model (nvllm stop stops the service)")
+    ul.add_argument("model")
+    ul.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
+
+    tu = sub.add_parser("tui", help="the terminal control interface (same features as the WebUI)")
+    tu.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
+
+    en = sub.add_parser("engine", help="the vLLM engine inside NvLLM's isolated environment")
+    en.add_argument("action", choices=["status", "pull"], help="status | pull")
+    en.add_argument("--ref", default=None, help="vLLM version or branch to pull (default: main)")
+    en.add_argument("--no-install", action="store_true", help="fetch the sources only, do not install them")
+    en.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
 
     lg = sub.add_parser("logs", help="list log files, or tail/follow one (default: service.log)")
     lg.add_argument("name", nargs="?", default=None, help="log file to read (service.log or a model name)")
@@ -292,6 +321,23 @@ def main(argv: list[str] | None = None) -> int:
         return run_server(rest, prog="nvllm serve")
     if cmd == "daemon":
         return daemon.cmd_daemon(rest)
+    if cmd == "webui":
+        return webui.cmd_webui(rest)
+    # ---- resident service lifecycle (0.10.0) — local commands, no server needed
+    if cmd == "start":
+        return daemon.service_start()
+    if cmd == "stop":
+        # `nvllm stop` = stop the *service* (the product contract).
+        # A model argument is the old Ollama-style unload — point at `nvllm unload`.
+        if rest and not rest[0].startswith("-"):
+            print("nvllm: 'stop' stops the resident service — to unload a model use:  nvllm unload "
+                  + rest[0], file=sys.stderr)
+            return 2
+        return daemon.service_stop()
+    if cmd == "restart":
+        return daemon.service_restart()
+    if cmd == "status":
+        return daemon.service_status()
     # `--version` / `-V` are flags, not commands — answer them here (before the
     # did-you-mean below) so the natural `nvllm --version` idiom keeps working
     # and the installer's smoke test passes. (0.8.1: the did-you-mean added in
@@ -359,6 +405,8 @@ def main(argv: list[str] | None = None) -> int:
             return client.cmd_create(url, args.name, args.base, args.system, options)
         if args.command == "rm":
             return client.cmd_rm(url, args.name)
+        if args.command == "pull":
+            return client.cmd_pull(url, args.model, mirror=args.mirror, direct=args.direct)
         if args.command == "route":
             return client.cmd_route(url, args.text)
         if args.command == "router":
@@ -377,8 +425,16 @@ def main(argv: list[str] | None = None) -> int:
             if extra and extra[0] == "--":  # argparse's REMAINDER separator
                 extra = extra[1:]
             return launch.cmd_launch(url, args.agent, args.model, extra, list_only=args.list)
-        if args.command == "stop":
+        if args.command == "unload":
             return client.cmd_stop(url, args.model)
+        if args.command == "tui":
+            # lazy import: the TUI is an optional surface — the CLI stays usable
+            # even when its module is not installed.
+            from . import tui
+
+            return tui.run_tui(url)
+        if args.command == "engine":
+            return client.cmd_engine(url, args.action, ref=args.ref, install=not args.no_install)
         if args.command == "logs":
             return client.cmd_logs(url, name=args.name, lines=args.lines, follow=args.follow)
         if args.command == "doctor":

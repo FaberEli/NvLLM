@@ -17,13 +17,16 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
 from . import __version__, anthropic, forward
 from .catalog import Capability, ModelInfo, read_decision_info
 from .config import Settings
 from .created import CreatedModel, CreatedStore
 from .discovery import by_name, discover
+from . import engine as engine_mod
+from . import hf
+from . import webui as webui_mod
 from .router import AUTOROUTER_NAME, ROUTE_ALIAS, ROUTE_TRIGGERS, Router, RouterDecision
 from .router_config import RouterConfig, RouterConfigStore
 from .workers import Worker, WorkerManager
@@ -374,8 +377,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ---- misc ---------------------------------------------------------
     @app.get("/", include_in_schema=False)
-    async def root() -> PlainTextResponse:
-        return PlainTextResponse("nvllm-serve is running")
+    async def root() -> Any:
+        """The WebUI — served by the resident service on its own port (0.10.0).
+
+        One service, two control surfaces: the same page the TUI mirrors.
+        A non-browser client still gets the plain-text banner.
+        """
+        html = webui_mod.page_html()
+        if html is None:
+            return PlainTextResponse("nvllm-serve is running")
+        return HTMLResponse(html)
+
+    @app.get("/api/service", include_in_schema=False)
+    async def api_service() -> dict[str, Any]:
+        """Service + engine + lifecycle snapshot (drives the WebUI header)."""
+        from . import daemon as daemon_mod
+
+        return {
+            "up": True,
+            "version": __version__,
+            "service": daemon_mod.service_status_data(),
+            "engine": engine_mod.status(),
+        }
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> dict[str, Any]:
@@ -529,6 +552,155 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"'{name}' is not a created model")
         log.info("deleted created model: %s", name)
         return {"name": name}
+
+
+    # ---- HuggingFace Hub (0.9.0): mirror config, downloads, cache management ----
+    # The download engine lives here (not in the WebUI) so pulls survive the
+    # WebUI being stopped, and the CLI polls the same job store. The hub cache
+    # root is the *server's* settings.hub_root() — what "nvllm list" scans.
+
+    app.state.hf_jobs = hf.JobStore()
+    app.state.engine_jobs = engine_mod.EngineStore()
+
+    @app.post("/api/refresh")
+    async def api_refresh() -> dict[str, Any]:
+        """Re-scan the HF cache; in-place replace so every closure (find_model,
+        the router's candidate list) sees the new entries immediately."""
+        fresh = discover(settings.hub_root())
+        catalog[:] = fresh
+        log.info("catalog refreshed: %d model(s)", len(fresh))
+        return {"total": len(fresh)}
+
+    @app.get("/api/hf/config")
+    async def api_hf_config() -> dict[str, Any]:
+        return hf.load_config(settings.state_dir())
+
+    @app.post("/api/hf/config")
+    async def api_hf_config_set(request: Request) -> dict[str, Any]:
+        body = await _json_body(request)
+        cfg = hf.load_config(settings.state_dir())
+        if "mirror" in body and isinstance(body["mirror"], str) and body["mirror"].strip():
+            m = body["mirror"].strip()
+            if m != "auto" and not m.startswith("http"):
+                raise HTTPException(status_code=400, detail="'mirror' must be 'auto', 'direct', or an http(s) URL")
+            cfg["mirror"] = m
+        if "mirrors" in body and isinstance(body["mirrors"], list) and all(
+            isinstance(x, str) and x.startswith("http") for x in body["mirrors"]
+        ):
+            cfg["mirrors"] = body["mirrors"]
+        p = hf.save_config(settings.state_dir(), cfg)
+        return {"saved": True, "path": str(p), "config": cfg}
+
+    @app.post("/api/hf/probe")
+    async def api_hf_probe(request: Request) -> dict[str, Any]:
+        body = await _json_body(request)
+        urls = body.get("endpoints")
+        if not isinstance(urls, list):
+            raise HTTPException(status_code=400, detail='"endpoints" must be a list of URLs')
+        results = []
+        for u in urls[:8]:
+            ok, ms = hf.probe_endpoint(str(u))
+            results.append({"endpoint": str(u), "ok": ok, "latency_ms": ms})
+        return {"results": results}
+
+    def _refresh_catalog_inplace() -> None:
+        """Re-scan the HF cache in place after a pull finishes, so the new model
+        shows up in /api/tags + `nvllm list` without a service restart."""
+        fresh = discover(settings.hub_root())
+        catalog[:] = fresh
+        log.info("catalog auto-refreshed after pull: %d model(s)", len(fresh))
+
+    @app.get("/api/hf/jobs")
+    async def api_hf_jobs() -> dict[str, Any]:
+        return {"jobs": app.state.hf_jobs.list_recent()}
+
+    @app.get("/api/hf/jobs/{job_id}")
+    async def api_hf_job(job_id: str) -> dict[str, Any]:
+        job = app.state.hf_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"no such job '{job_id}'")
+        return job.to_api()
+
+    @app.post("/api/hf/pull")
+    async def api_hf_pull(request: Request) -> dict[str, Any]:
+        body = await _json_body(request)
+        name = str(body.get("model") or "").strip()
+        try:
+            repo, revision = hf.parse_ref(name)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        cfg = hf.load_config(settings.state_dir())
+        endpoint, source = hf.choose_endpoint(
+            cfg,
+            direct=bool(body.get("direct")),
+            mirror=str(body.get("mirror") or "") or None,
+            state_dir=settings.state_dir(),
+        )
+        running = app.state.hf_jobs.running()
+        if running is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"a download is already running ({running.id}: {running.repo}); wait for it to finish",
+            )
+        job = hf.PullJob(
+            repo, revision, endpoint, source, settings.hub_root(),
+            token=str(body.get("token") or "") or None,
+            on_done=lambda j: _refresh_catalog_inplace(),
+        )
+        app.state.hf_jobs.add(job)
+        job.start()
+        log.info("pull started: %s:%s via %s (%s)", repo, revision, endpoint, source)
+        return job.to_api()
+
+    @app.get("/api/hf/cache")
+    async def api_hf_cache() -> dict[str, Any]:
+        return {"root": str(settings.hub_root()), "entries": hf.cache_entries(settings.hub_root())}
+
+    @app.delete("/api/hf/cache/{repo:path}")
+    async def api_hf_cache_remove(repo: str) -> dict[str, Any]:
+        try:
+            path = hf.remove_from_cache(settings.hub_root(), repo)
+        except (ValueError, FileNotFoundError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        fresh = discover(settings.hub_root())
+        catalog[:] = fresh
+        log.info("removed from HF cache: %s (catalog now %d)", repo, len(fresh))
+        return {"removed": path, "total": len(fresh)}
+
+    # ---- the vLLM engine inside NvLLM's isolated environment (0.10.0) ----
+    @app.get("/api/engine")
+    async def api_engine() -> dict[str, Any]:
+        """The engine picture: the isolated tree + the vLLM installed in the venv."""
+        return {"engine": engine_mod.status()}
+
+    @app.get("/api/engine/jobs")
+    async def api_engine_jobs() -> dict[str, Any]:
+        return {"jobs": app.state.engine_jobs.list_recent()}
+
+    @app.get("/api/engine/jobs/{job_id}")
+    async def api_engine_job(job_id: str) -> dict[str, Any]:
+        job = app.state.engine_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"no engine job '{job_id}'")
+        return job.to_api()
+
+    @app.post("/api/engine/pull")
+    async def api_engine_pull(body: dict[str, Any]) -> dict[str, Any]:
+        """Pull the vLLM project files into the isolated environment."""
+        ref = (body.get("ref") or "").strip() or None
+        install = bool(body.get("install", True))
+        running = app.state.engine_jobs.running()
+        if running is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"an engine pull is already running ({running.id}: {running.ref or 'default'}); "
+                       "wait for it to finish",
+            )
+        job = engine_mod.EngineJob(ref=ref, install=install)
+        app.state.engine_jobs.add(job)
+        job.start()
+        log.info("engine pull started: ref=%s install=%s", ref or "default", install)
+        return job.to_api()
 
     @app.get("/api/router")
     async def api_router() -> dict[str, Any]:

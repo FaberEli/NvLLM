@@ -71,6 +71,40 @@ inference engine: one `nvllm` CLI, a resident model service, and local agents
 > failure from the previous attempt. `nvllm launch claude` also no longer leaks an
 > ambient `ANTHROPIC_MODEL` into the spawned session — the model name travels
 > through its settings.json only. +2 tests → 223 green.
+>
+> **0.9.0 (this release):** **an on-demand WebUI + real model downloads.**
+> `nvllm webui start|stop|restart|status` brings up a single-file control panel
+> (dashboard / models / pull / mirror settings / live download progress) on its
+> own process (default port 8024, `$NVLLM_WEBUI_PORT`); it consumes **nothing
+> while stopped** — no unit, no process. `nvllm pull <org>/<name>[:tag]`
+> (Ollama-style, `--mirror URL` / `--direct`) downloads from HuggingFace into the
+> same hub cache the service already serves from; downloads run **in the
+> resident service** (job store), so they survive the WebUI stopping or the
+> CLI exiting — Ctrl-C just detaches. Mirror auto-selection probes the official
+> endpoint then your configured mirrors (default: hf-mirror.com), caches the
+> choice for 10 min, and never touches `HF_ENDPOINT`; the config lives in one
+> shared `hf.json` that the WebUI's mirror tab edits. A finished pull
+> re-scans the catalog in place — the model appears in `nvllm list` without a
+> restart. +56 tests → 279 green.
+>
+> **0.10.0 (this release):** **two equal control surfaces, a real service
+> lifecycle, and the vLLM engine inside NvLLM's own sandbox.**
+> **TUI + WebUI, no hierarchy:** `nvllm tui` (terminal) and `nvllm webui`
+> (browser) offer the *same* features — dashboard, models, model pull, mirror
+> settings, the vLLM engine, the logs — and differ only in interaction. The
+> WebUI is served by the resident service on **its own port (8004)**: no second
+> process, no proxy.
+> **Service lifecycle:** `nvllm start` (enable + start → autostart at boot and
+> auto-restart after a crash), `nvllm stop` (disable + stop → cancels both),
+> `nvllm restart` (restart only → the autostart settings are untouched) and
+> `nvllm status`. Installing and starting are now two verbs: `install.sh`
+> installs the unit, `nvllm start` brings it up. (Model unloading moved to
+> `nvllm unload MODEL`.)
+> **The engine, isolated:** from either surface you can pull the **vLLM project
+> files** into NvLLM's own environment (`$NVLLM_HOME/engine` + a private venv)
+> and install them there — the engine that drives your models never touches the
+> system Python. `nvllm engine status|pull` does the same from the CLI.
+> +30 tests → 309 green.
 
 Built to serve **NVFP4-quantized** models at full speed on **DGX Spark (GB10)**
 unified memory. It discovers models from your local HuggingFace hub cache,
@@ -112,7 +146,7 @@ nvllm launch claude -p "hello"       # run Claude Code on the local models
 nvllm launch codex exec "say hi"     # run Codex CLI on the local models
 nvllm launch --list                  # supported agents + availability
 nvllm ps                             # loaded (resident) models + UNTIL
-nvllm stop nvidia/Qwen3-8B-NVFP4     # unload a model
+nvllm unload nvidia/Qwen3-8B-NVFP4   # unload a model (nvllm stop = stop the service)
 nvllm logs                           # list log files + tail the service log
 nvllm logs <model> -f                # follow one log (service.log or a model)
 nvllm doctor                         # environment + service health report
@@ -197,14 +231,21 @@ include them.
 |---|---|---|
 | `nvllm serve` | `ollama serve` | start the server (foreground) |
 | `nvllm daemon …` | — | NvLLM-only: install / start / stop / inspect the systemd user service (installed by default since 0.8.0) |
+| `nvllm start` | — | NvLLM-only (0.10.0): start the resident service — autostart at boot + auto-restart after a crash |
+| `nvllm stop` | — | NvLLM-only (0.10.0): stop the resident service (also cancels autostart + auto-restart) |
+| `nvllm restart` | — | NvLLM-only (0.10.0): restart the service — the autostart settings are NOT changed |
+| `nvllm status` | — | NvLLM-only (0.10.0): service state — installed / enabled / active / URL |
+| `nvllm tui` | — | NvLLM-only (0.10.0): the terminal control interface — same features as the WebUI |
+| `nvllm webui` | — | NvLLM-only (0.10.0): the browser control interface — on the service's own port (8004) |
+| `nvllm engine status|pull` | — | NvLLM-only (0.10.0): the vLLM project files inside NvLLM's isolated environment |
 | `nvllm list` | `ollama list` | NvLLM lists the **local HF cache**; Ollama lists registry-downloaded models |
 | `nvllm run` | `ollama run` | one-shot prompt or interactive REPL |
 | `nvllm ps` | `ollama ps` | loaded models |
-| `nvllm stop` | `ollama stop` | unload a model |
+| `nvllm unload MODEL` | `ollama stop` | unload a model (since 0.10.0 `nvllm stop` stops the **service**) |
 | `nvllm show` | `ollama show` | model details |
 | `nvllm launch` | `ollama launch` | start a local agent (Claude Code / Codex / …) on the local models |
 | `nvllm create NAME --from M` | `ollama create` | **metadata only**: base + system + params (NvLLM never copies weights; Ollama builds a GGUF) |
-| `nvllm pull` | `ollama pull` | **not integrated** — NvLLM never downloads models; it prints guidance (`hf download <org>/<name>`) |
+| `nvllm pull <org>/<name>[:tag]` | `ollama pull` | **real since 0.9.0** — downloads from HuggingFace (official or an auto-selected mirror) into the hub cache the service already serves from; the download runs in the service, so it keeps going after Ctrl-C. Bare names are rejected; `:tag` pins a revision |
 | `nvllm rm NAME` | `ollama rm` | works for **created** models; for HF-cache models it prints guidance (delete the `models--*` dir) |
 | `nvllm router on\|off\|status` | — | NvLLM-only: **activate / deactivate / inspect** the decision-model Router (pick the judge, optional recommend) |
 | `model: "AutoRouter"` | — | NvLLM-only: the resident decision-model judge routes this request to the best local model (appears once routing is activated) |
@@ -616,7 +657,7 @@ Workers (the `vllm serve` subprocesses) always bind `127.0.0.1` regardless of
 | POST | `/api/show` | Ollama — model info |
 | POST | `/api/create` | Ollama — create a virtual model (base + system + params, metadata only) |
 | POST | `/api/rm` | Ollama — remove a virtual model (real models: 404 + guidance) |
-| POST | `/api/unload` | Ollama — unload a loaded model (`nvllm stop`) |
+| POST | `/api/unload` | Ollama — unload a loaded model (`nvllm unload`) |
 | POST | `/api/chat`, `/api/generate` | Ollama — inference (stream + non-stream) |
 | POST | `/api/embed`, `/api/embeddings` | Ollama — embeddings |
 | GET | `/api/router` | routing status: `enabled` (live) + `configured` (persisted) + judge + candidates + the `decision_models` in cache |
@@ -785,3 +826,32 @@ use.
   value would die on the native whitelist gate or silently override the
   settings.json model — the dogfood setup where this session itself runs
   through NvLLM exposed it). +2 tests → **223 green**. ✅
+- **M19 (0.9.0)** — **on-demand WebUI + real model downloads**:
+  `nvllm webui start|stop|restart|status` runs the single-file control panel
+  (dashboard / models / pull / mirror settings / live progress) as its own
+  process (default :8024) — nothing is started, and nothing is consumed, while
+  it is stopped. `nvllm pull <org>/<name>[:tag]` (Ollama-style; `--mirror URL`
+  / `--direct`) downloads from HuggingFace via the new `hf.py` engine into the
+  hub cache the service already serves from; mirror auto-selection probes
+  official-then-mirrors, caches the choice 10 min, and never touches
+  `HF_ENDPOINT` (one shared `hf.json` — the WebUI's mirror tab edits the same
+  file). Downloads run in the resident service's job store (one at a time,
+  409 on a concurrent pull), so a pull survives the WebUI stopping and the
+  CLI exiting; finished pulls re-scan the catalog in place, so the model
+  appears in `nvllm list` without a restart. +56 tests (27 test_hf + 25
+  test_webui + 5 CLI pull, minus the old pull-refusal test) →
+  **279 green**. ✅
+- **M20 (0.10.0)** — **two equal control surfaces + a real service lifecycle +
+  the vLLM engine inside NvLLM's sandbox**: `nvllm tui` (terminal) and
+  `nvllm webui` (browser, now served by the resident service **on its own
+  port 8004** — the separate :8024 WebUI process is gone) offer the same
+  features, with no hierarchy between them; the resident-service verbs
+  `nvllm start|stop|restart|status` (start = enable + start → autostart at
+  boot + auto-restart; stop = disable + stop → cancels both; restart = restart
+  only → autostart untouched), with `install.sh` now installing the unit
+  without starting it (`Restart=always` in the unit) and model unloading
+  moved to `nvllm unload`; the new `engine.py` pulls the **vLLM project
+  files** into NvLLM's own environment (`$NVLLM_HOME/engine` + a private venv)
+  and can install them there (`pip install -e`), so the engine never touches
+  the system Python — reachable from the TUI, the WebUI (`引擎` tab) and the
+  CLI (`nvllm engine status|pull`). +30 tests → **309 green**. ✅
