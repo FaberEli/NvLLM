@@ -24,7 +24,7 @@ from .catalog import Capability, ModelInfo, read_decision_info
 from .config import Settings
 from .created import CreatedModel, CreatedStore
 from .discovery import by_name, discover
-from . import engine as engine_mod
+from . import components as components_mod
 from . import hf
 from . import webui as webui_mod
 from .router import AUTOROUTER_NAME, ROUTE_ALIAS, ROUTE_TRIGGERS, Router, RouterDecision
@@ -390,14 +390,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/service", include_in_schema=False)
     async def api_service() -> dict[str, Any]:
-        """Service + engine + lifecycle snapshot (drives the WebUI header)."""
+        """Service + components + lifecycle snapshot (drives the WebUI header)."""
         from . import daemon as daemon_mod
 
         return {
             "up": True,
             "version": __version__,
             "service": daemon_mod.service_status_data(),
-            "engine": engine_mod.status(),
+            "components": components_mod.status(),
         }
 
     @app.get("/healthz", include_in_schema=False)
@@ -560,7 +560,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # root is the *server's* settings.hub_root() — what "nvllm list" scans.
 
     app.state.hf_jobs = hf.JobStore()
-    app.state.engine_jobs = engine_mod.EngineStore()
+    app.state.component_jobs = components_mod.ComponentStore()
 
     @app.post("/api/refresh")
     async def api_refresh() -> dict[str, Any]:
@@ -667,39 +667,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         log.info("removed from HF cache: %s (catalog now %d)", repo, len(fresh))
         return {"removed": path, "total": len(fresh)}
 
-    # ---- the vLLM engine inside NvLLM's isolated environment (0.10.0) ----
-    @app.get("/api/engine")
-    async def api_engine() -> dict[str, Any]:
-        """The engine picture: the isolated tree + the vLLM installed in the venv."""
-        return {"engine": engine_mod.status()}
+    # ---- components: what NvLLM pulls into its own environment (0.11.0) ----
+    @app.get("/api/components")
+    async def api_components() -> dict[str, Any]:
+        """The component picture (same shape as /api/service's "components"):
+        {"components": {key: {package, entry, desc, installed, version,
+        latest, entry_present}}, "venv", "python"}."""
+        return components_mod.status()
 
-    @app.get("/api/engine/jobs")
-    async def api_engine_jobs() -> dict[str, Any]:
-        return {"jobs": app.state.engine_jobs.list_recent()}
+    @app.get("/api/components/jobs")
+    async def api_component_jobs() -> dict[str, Any]:
+        return {"jobs": [j.to_api() for j in app.state.component_jobs.jobs]}
 
-    @app.get("/api/engine/jobs/{job_id}")
-    async def api_engine_job(job_id: str) -> dict[str, Any]:
-        job = app.state.engine_jobs.get(job_id)
+    @app.get("/api/components/jobs/{job_id}")
+    async def api_component_job(job_id: str) -> dict[str, Any]:
+        job = app.state.component_jobs.get(job_id)
         if job is None:
-            raise HTTPException(status_code=404, detail=f"no engine job '{job_id}'")
+            raise HTTPException(status_code=404, detail=f"no component job '{job_id}'")
         return job.to_api()
 
-    @app.post("/api/engine/pull")
-    async def api_engine_pull(body: dict[str, Any]) -> dict[str, Any]:
-        """Pull the vLLM project files into the isolated environment."""
-        ref = (body.get("ref") or "").strip() or None
-        install = bool(body.get("install", True))
-        running = app.state.engine_jobs.running()
-        if running is not None:
+    @app.post("/api/components/install")
+    async def api_component_install(body: dict[str, Any]) -> dict[str, Any]:
+        """Install/upgrade a component into NvLLM's own isolated venv.
+
+        body: {"component": "hf-cli" | "vllm" | "vllm-omni", "version"?: "x.y.z"} —
+        an omitted version means "latest stable now". One install at a time.
+        """
+        component = (body.get("component") or "").strip()
+        if component not in components_mod.COMPONENTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unknown component '{component or '-'}' "
+                       f"(available: {', '.join(components_mod.COMPONENTS)})",
+            )
+        version = (body.get("version") or "").strip() or None
+        if version is not None and not version.split(".")[0].isdigit():
+            raise HTTPException(status_code=400, detail=f"bad version '{version}'")
+        if app.state.component_jobs.busy():
+            running = next(j for j in app.state.component_jobs.jobs if j.status == "running")
             raise HTTPException(
                 status_code=409,
-                detail=f"an engine pull is already running ({running.id}: {running.ref or 'default'}); "
+                detail=f"a component install is already running ({running.id}: {running.spec}); "
                        "wait for it to finish",
             )
-        job = engine_mod.EngineJob(ref=ref, install=install)
-        app.state.engine_jobs.add(job)
-        job.start()
-        log.info("engine pull started: ref=%s install=%s", ref or "default", install)
+        job = app.state.component_jobs.start(component, version)
+        if job is None:
+            raise HTTPException(status_code=409, detail="a component install is already running")
+        log.info("component install started: %s %s", component, version or "(latest)")
         return job.to_api()
 
     @app.get("/api/router")
@@ -922,6 +936,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "max_models": settings.max_models,
                 "keep_alive": settings.default_keep_alive,
                 "gpu_memory_utilization": settings.worker_gpu_memory_utilization,
+                "nvfp4_load_format": settings.worker_load_format,
+                "nvfp4_max_batched_tokens": settings.worker_max_batched_tokens,
+                "nvfp4_speculative": settings.worker_speculative,
+                "nvfp4_spec_tokens": settings.worker_spec_tokens,
                 "hub_root": str(settings.hub_root()),
                 "logs_dir": str(settings.logs_dir()),
                 "state_dir": str(settings.state_dir()),
@@ -930,6 +948,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "total": len(catalog),
                 "supported": len(supported),
                 "decision": sum(1 for m in catalog if m.is_decision_model),
+                "nvfp4": sum(1 for m in supported if m.quantization == "nvfp4"),
+                "mtp": sum(1 for m in supported if m.has_mtp),
                 "loaded": [w.name for w in loaded],
             },
             "workers": [
@@ -1061,7 +1081,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with manager.track(worker):
             return await forward.openai_passthrough(worker, "/v1/embeddings", body)
 
-    # ---- Anthropic-compatible (for `nvllm launch claude` & other Anthropic clients) ----
+    # ---- Anthropic-compatible (Claude Code & other Anthropic clients) ----
     def _anthropic_error(e: HTTPException) -> JSONResponse:
         code, payload = anthropic.error_response(e.status_code, str(e.detail))
         return JSONResponse(status_code=code, content=payload)

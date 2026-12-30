@@ -48,7 +48,7 @@ def fake(monkeypatch):
 
 def _doctor():
     return {
-        "version": "0.10.0",
+        "version": "0.11.0",
         "settings": {"port": 8004, "hub_root": "/hub", "logs_dir": "/logs"},
         "models": {"total": 3, "supported": 2, "decision": 1, "loaded": ["a/b:main"]},
         "workers": [{"name": "a/b:main", "state": "ready"}],
@@ -63,7 +63,7 @@ def _doctor():
 def test_menu_content():
     m = tui.render_menu()
     for line in ("1) 概览", "2) 模型", "3) 下载模型", "4) 镜像站",
-                 "5) 引擎", "6) 日志", "7) 服务", "0) 退出"):
+                 "5) 组件", "6) 日志", "7) 服务", "0) 退出"):
         assert line in m
     assert tui.BANNER.startswith("NvLLM TUI")
 
@@ -112,7 +112,7 @@ def test_overview_screen(fake, capsys):
     answers = iter(["1", "0"])
     tui.run_tui("http://x", in_fn=lambda p: next(answers))
     out = capsys.readouterr().out
-    assert "0.10.0" in out
+    assert "0.11.0" in out
     assert "NVIDIA GB10" in out
     assert "acme/X" in out
 
@@ -177,24 +177,38 @@ def test_mirror_screen_adds_a_mirror(fake, capsys):
     assert posted and "https://mirror.example" in posted[-1][1]["mirrors"]
 
 
-def test_engine_screen_status_and_pull(fake, capsys):
+def test_components_screen_status_and_install(fake, capsys):
     fake.routes["/api/doctor"] = _doctor()
-    fake.routes["/api/engine"] = {"engine": {
-        "root": "/root/engine", "venv": "/root/venv",
-        "source": {"present": False, "path": "/root/engine/vllm", "ref": None, "commit": None},
-        "installed": {"version": None, "python": None, "isolated": True},
-    }}
-    fake.routes["/api/engine/pull"] = {"id": "engine-1", "ref": "v0.31.0", "install": True}
-    fake.routes["/api/engine/jobs/engine-1"] = {"id": "engine-1", "status": "done",
-                                                 "phase": "done", "progress": "引擎就绪"}
-    answers = iter(["5", "1", "v0.31.0", "0"])
+    fake.routes["/api/components"] = {
+        "components": {
+            "hf-cli": {"package": "huggingface_hub", "entry": "hf",
+                       "desc": "HF CLI", "installed": True, "version": "2.8.0",
+                       "latest": "2.9.0", "entry_present": True},
+            "vllm": {"package": "vllm", "entry": "vllm serve",
+                     "desc": "vLLM", "installed": False, "version": None,
+                     "latest": "0.36.0", "entry_present": False},
+            "vllm-omni": {"package": "vllm-omni", "entry": "vllm-omni serve",
+                          "desc": "omni", "installed": False, "version": None,
+                          "latest": "0.34.0", "entry_present": False},
+        },
+        "venv": "/root/venv", "python": "/root/venv/bin/python",
+    }
+    fake.routes["/api/components/install"] = {"id": "comp-1", "component": "vllm",
+                                              "spec": "vllm==0.36.0", "status": "running"}
+    fake.routes["/api/components/jobs/comp-1"] = {"id": "comp-1", "status": "done",
+                                                  "phase": "installed",
+                                                  "progress": "vllm==0.36.0"}
+    answers = iter(["5", "2", "0"])
     rc = tui.run_tui("http://x", in_fn=lambda p: next(answers))
     out = capsys.readouterr().out
     assert rc == 0
-    assert "/root/engine" in out
-    assert "引擎就绪" in out
-    posted = [p for p in fake.posts if p[0] == "/api/engine/pull"]
-    assert posted and posted[0][1] == {"ref": "v0.31.0", "install": True}
+    assert "/root/venv" in out
+    assert "hf-cli" in out and "vllm-omni" in out
+    assert "已安装 2.8.0" in out
+    assert "未安装（最新稳定 0.36.0）" in out
+    assert "vllm 已就绪" in out
+    posted = [p for p in fake.posts if p[0] == "/api/components/install"]
+    assert posted and posted[0][1] == {"component": "vllm"}
 
 
 def test_logs_screen(fake, capsys):

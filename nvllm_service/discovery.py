@@ -96,10 +96,98 @@ def _estimate_parameters(cfg: dict) -> int:
     return int(n)
 
 
-def _quantization(cfg: dict) -> str:
+def _group_is_nvfp4(g: dict) -> bool:
+    """True if a single quantization config-group describes NVFP4 weights."""
+    if str(g.get("format") or "").lower() == "nvfp4-pack-quantized":
+        return True
+    w = g.get("weights") or {}
+    if isinstance(w, dict) and str(w.get("type") or "").lower() == "float" and w.get("num_bits") == 4:
+        return True
+    return False
+
+
+def _config_is_nvfp4(q: dict) -> bool:
+    """True if a quantization_config dict describes (at least partly) NVFP4.
+
+    Handles every shape seen in the local pool:
+      - quant_algo/quant_method == NVFP4 / W4A16_NVFP4  (NVIDIA modelopt)
+      - MIXED_PRECISION / modelopt_mixed: one NVFP4 weight group + often an
+        FP8 group (KV cache) - only the NVFP4 group counts
+      - compressed-tensors (Nemotron 3.5 Embed/Rerank): nvfp4-pack-quantized group
+    """
+    if not isinstance(q, dict) or not q:
+        return False
+    algo = str(q.get("quant_algo") or q.get("quant_method") or "").lower()
+    if "nvfp4" in algo:
+        return True
+    groups = q.get("config_groups") or {}
+    if isinstance(groups, dict):
+        return any(_group_is_nvfp4(g) for g in groups.values() if isinstance(g, dict))
+    return False
+
+
+def _nvfp4_scale_signals(snapshot: Path) -> bool:
+    """Detect NVFP4 from weight-tensor scale names when the checkpoint ships no
+    quantization_config at all (several NVIDIA NVFP4 models do).
+
+    NVFP4 stores two scales per linear - weight_scale and weight_scale_2
+    (the FP8 re-scaling of the packed FP4 weights) - plus input_scale for
+    activations. That co-occurrence is NVFP4-specific; a single weight_scale
+    alone is just generic quantization.
+    """
+    for idx in snapshot.glob("*.safetensors.index.json"):
+        w = _load_json(idx)
+        if not w:
+            continue
+        names = list((w.get("weight_map") or {}).keys())
+        if not names:
+            continue
+        if any("weight_scale_2" in n for n in names):
+            return True
+        if any(n.endswith("weight_scale") for n in names) and any(n.endswith("input_scale") for n in names):
+            return True
+    return False
+
+
+def _quantization(cfg: dict, snapshot: Path | None = None) -> str:
+    """Normalized quantization label.
+
+    NVFP4 in any of its spellings -> "nvfp4" (so the catalog, Router, doctor
+    and CLI all agree); other schemes -> the raw lowercased algo/method; a
+    checkpoint that ships no quantization_config -> "" unless its weight index
+    carries the NVFP4 scale-tensor signature.
+    """
+    if _config_is_nvfp4(cfg.get("quantization_config") or {}):
+        return "nvfp4"
     q = cfg.get("quantization_config") or {}
-    algo = q.get("quant_algo") or q.get("quant_method") or ""
-    return str(algo).lower()
+    if isinstance(q, dict) and q:
+        return str(q.get("quant_algo") or q.get("quant_method") or "").lower()
+    if snapshot is not None and _nvfp4_scale_signals(snapshot):
+        return "nvfp4"
+    return ""
+
+
+# Structural config keys that mark a checkpoint as shipping an MTP (multi-token
+# prediction) head - the draft head vLLM consumes with
+# --speculative-config method mtp. Matched on the key (generic, never a
+# specific repo), the same rule as decision-model detection.
+_MTP_MARKER_KEYS = (
+    "mtp_num_hidden_layers",
+    "mtp_layers_block_type",
+    "mtp_block_configs",
+    "mtp_hybrid_override_pattern",
+)
+
+
+def _has_mtp_head(cfg: dict, text_cfg: dict) -> bool:
+    """True if the snapshot ships an MTP head usable for spec-decode drafting."""
+    for c in (cfg, text_cfg):
+        if not isinstance(c, dict):
+            continue
+        for k in c:
+            if str(k).lower() in _MTP_MARKER_KEYS:
+                return True
+    return False
 
 
 def _detect_capabilities(cfg: dict, snapshot: Path) -> set[Capability]:
@@ -217,7 +305,8 @@ def _scan_one(model_dir: Path, hub_root: Path) -> list[ModelInfo]:
             hidden_size=int(hidden),
             vocab_size=int(cfg.get("vocab_size") or text_cfg.get("vocab_size") or 0),
             parameter_count=_estimate_parameters({**text_cfg, **{k: v for k, v in cfg.items() if k not in text_cfg}}),
-            quantization=_quantization(cfg) or _quantization(text_cfg),
+            quantization=_quantization(cfg, snapshot) or _quantization(text_cfg, snapshot),
+            has_mtp=_has_mtp_head(cfg, text_cfg),
             embedding_length=int(hidden) if Capability.EMBEDDING in caps else None,
             capabilities=caps,
             supported=unsupported is None,

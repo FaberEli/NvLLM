@@ -13,7 +13,7 @@ import pytest
 from nvllm_service import client as c
 from nvllm_service import cli
 
-# fixtures: live_server / nvllm_env live in conftest.py (shared with test_launch)
+# fixtures: live_server / nvllm_env live in conftest.py (shared)
 
 
 def _load_model(url: str, model: str = "acme/TinyLM") -> None:
@@ -330,9 +330,9 @@ def test_help(capsys):
     rc = cli.main(["help"])
     out = capsys.readouterr().out
     assert rc == 0
-    for token in ("nvllm serve", "nvllm daemon", "nvllm list", "nvllm run", "nvllm launch",
+    for token in ("nvllm serve", "nvllm daemon", "nvllm list", "nvllm run",
                    "nvllm start", "nvllm stop", "nvllm restart", "nvllm status",
-                   "nvllm tui", "nvllm webui", "nvllm engine", "NVLLM_SERVER"):
+                   "nvllm tui", "nvllm webui", "nvllm components", "NVLLM_SERVER"):
         assert token in out
 
 
@@ -343,27 +343,34 @@ def test_no_args_prints_help(capsys):
     assert "nvllm serve" in out
 
 
-# ---- engine (the vLLM engine in the isolated environment) ------------------------
+# ---- components (the pieces NvLLM pulls into its own environment) ---------------
 
 
-def test_engine_status(nvllm_env, capsys):
-    rc = cli.main(["engine", "status"])
+def test_components_status(nvllm_env, monkeypatch, capsys):
+    from nvllm_service import components
+
+    monkeypatch.setenv("NVLLM_VENV", "/nonexistent/venv")
+    monkeypatch.setattr(components, "_pypi_query",
+                        lambda package: {"releases": {"0.36.0": [], "2.8.0": []}})
+    rc = cli.main(["components", "status"])
     out = capsys.readouterr().out
     assert rc == 0
-    assert "engine root:" in out
     assert "isolated venv:" in out
+    assert "未安装" in out  # nothing in the (nonexistent) isolated venv
+    assert "hf-cli" in out and "vllm-omni" in out
 
 
-def test_engine_pull(nvllm_env, monkeypatch, capsys):
-    from nvllm_service import engine
+def test_components_install(nvllm_env, monkeypatch, capsys):
+    from nvllm_service import components
 
-    monkeypatch.setattr(engine, "clone_source", lambda ref=None, on_log=None: (0, "ok"))
-    monkeypatch.setattr(engine, "_pip_install", lambda src, on_log=None: (0, "ok"))
-    rc = cli.main(["engine", "pull", "--ref", "v0.31.0", "--no-install"])
+    monkeypatch.setenv("NVLLM_VENV", "/nonexistent/venv")
+    monkeypatch.setattr(components, "_pip_install", lambda spec, on_log=None: (0, "ok"))
+    rc = cli.main(["components", "install", "hf-cli"])
     out = capsys.readouterr().out
     assert rc == 0
-    assert "engine pull started" in out
+    assert "component install started" in out
     assert "success" in out
+    assert "组件已就绪" in out
 
 
 # ---- did-you-mean (unknown commands) -------------------------------------------
@@ -383,14 +390,6 @@ def test_unknown_command_suggests_daemon(capsys):
     err = capsys.readouterr().err
     assert rc == 2
     assert "did you mean 'daemon'" in err
-
-
-def test_launch_list_via_cli(capsys):
-    rc = cli.main(["launch", "--list"])
-    out = capsys.readouterr().out
-    assert rc == 0
-    assert "claude" in out and "codex" in out
-    assert "anthropic" in out and "openai" in out
 
 
 def test_version(nvllm_env, capsys):

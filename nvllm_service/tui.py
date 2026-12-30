@@ -2,7 +2,8 @@
 
 The browser WebUI (nvllm_service/webui.html) and this TUI are **equal**
 control surfaces: the same features (dashboard, models, model pull, mirror
-settings, the vLLM engine, the logs, the resident service), only the
+settings, the components (HF CLI / vLLM / vLLM-Omni), the logs, the
+resident service), only the
 interaction differs — terminal vs browser. Neither is privileged.
 
 The TUI talks to the running resident service over HTTP (like every other
@@ -28,7 +29,7 @@ MENU = """\
   2) 模型        列表 · 详情 · 卸载
   3) 下载模型    从 HuggingFace 拉取（自动选镜像）
   4) 镜像站      自动 / 指定 / 直连 · 探测
-  5) 引擎        vLLM 源码与隔离环境
+  5) 组件        HF CLI / vLLM / vLLM-Omni 装入隔离环境
   6) 日志        列出 · 尾部
   7) 服务        常驻服务 start / stop / restart / status
   0) 退出"""
@@ -125,7 +126,8 @@ class Tui:
         self.say(f"  版本        {d.get('version') or '—'}")
         self.say(f"  服务端口    {settings.get('port', '—')}")
         self.say(f"  模型        {models.get('total', 0)} 个（可服务 {models.get('supported', 0)}"
-                 f" · 决策模型 {models.get('decision', 0)}）")
+                 f" · 决策模型 {models.get('decision', 0)} · NVFP4 {models.get('nvfp4', 0)}"
+                 f" · MTP {models.get('mtp', 0)}）")
         self.say(f"  已加载      {len(ready)} 个 worker")
         self.say(f"  GPU         {gpu.get('name') or '未知'}")
         self.say(f"  缓存目录    {settings.get('hub_root', '—')}")
@@ -268,47 +270,58 @@ class Tui:
         self.say(f"  已保存：{saved.get('mirror')}  镜像 {len(saved.get('mirrors') or [])} 个")
         return saved
 
-    def screen_engine(self) -> None:
-        st = (self.get("/api/engine") or {}).get("engine") or {}
-        src = st.get("source") or {}
-        inst = st.get("installed") or {}
-        self.say("── 引擎 " + "─" * 52)
-        self.say(f"  隔离环境根目录  {st.get('root') or '—'}")
-        self.say(f"  专属 venv       {st.get('venv') or '—'}")
-        self.say(f"  vLLM 源码       {src.get('path') or '—'}"
-                 + (f"  @ {src.get('ref')}" if src.get("present") else "  （尚未拉取）"))
-        self.say(f"  已安装 vLLM     {inst.get('version') or '—'}")
-        self.say("  1) 拉取 vLLM 源码（并安装到隔离环境）  2) 仅拉取源码  0) 返回")
-        c = self.ask("选择 [0-2]: ").strip()
-        if c not in ("1", "2"):
+    def screen_components(self) -> None:
+        """The 组件 screen (0.11.0): what NvLLM has pulled into its own
+        isolated venv — hf-cli / vllm / vllm-omni — and the install action
+        (the engine and the download tool are NOT bundled with NvLLM)."""
+        st = self.get("/api/components") or {}
+        comps = st.get("components") or {}
+        self.say("── 组件 " + "─" * 52)
+        self.say(f"  隔离 venv    {st.get('venv') or '—'}")
+        keys = [k for k in ("hf-cli", "vllm", "vllm-omni") if k in comps]
+        for k in keys:
+            spec = comps[k] or {}
+            ver = spec.get("version")
+            if ver:
+                state = f"已安装 {ver}" + (f"（最新稳定 {spec.get('latest')}）"
+                                           if spec.get("latest") and spec["latest"] != ver
+                                           else "（已是最新）")
+            else:
+                state = f"未安装（最新稳定 {spec.get('latest') or '未知'}）"
+            self.say(f"  {k:<11} {state}")
+            self.say(f"            {spec.get('desc') or ''}")
+        self.say("  选序号安装/升级到最新稳定版 · 0) 返回")
+        ans = self.ask("选择 [0-%d]: " % len(keys)).strip()
+        if not ans.isdigit() or not (1 <= int(ans) <= len(keys)):
             return
-        ref = self.ask("版本或分支（回车=默认）: ").strip()
+        key = keys[int(ans) - 1]
         try:
-            job = self.post("/api/engine/pull",
-                             {"ref": ref or None, "install": c == "1"})
+            job = self.post("/api/components/install", {"component": key})
         except Exception as e:
-            self.say(f"  拉取失败: {e}")
+            self.say(f"  安装失败: {e}")
             return
         job_id = str(job.get("id"))
         last = ""
         while True:
             try:
-                data = self.get(f"/api/engine/jobs/{job_id}")
+                data = self.get(f"/api/components/jobs/{job_id}")
             except Exception as e:
                 self.say(f"  查询失败: {e}")
                 return
             status = data.get("status")
-            key = f"{data.get('phase')}:{data.get('progress')}"
-            if key != last:
+            poll = f"{data.get('phase')}:{data.get('progress')}"
+            if poll != last:
                 self.say(f"  {data.get('phase')} · {data.get('progress')}")
-                last = key
+                last = poll
             if status == "done":
-                self.say("引擎就绪")
+                self.say(f"{key} 已就绪 — 已装入 NvLLM 的隔离环境")
                 return
-            if status == "error":
+            if status == "failed":
                 self.say(f"失败: {data.get('error')}")
                 return
             self._sleep(self.poll_interval)
+
+
 
     def screen_logs(self) -> None:
         d = self.get("/api/logs")
@@ -387,7 +400,7 @@ class Tui:
                 elif choice == "4":
                     self.screen_mirror()
                 elif choice == "5":
-                    self.screen_engine()
+                    self.screen_components()
                 elif choice == "6":
                     self.screen_logs()
                 elif choice == "7":

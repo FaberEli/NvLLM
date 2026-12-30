@@ -113,7 +113,8 @@
   <button data-view="models">模型</button>
   <button data-view="pull">下载模型</button>
   <button data-view="mirror">镜像站</button>
-  <button data-view="engine">引擎</button>
+  <button data-view="components">组件</button>
+  <button data-view="logs">日志</button>
 </nav>
 <main>
   <!-- ================= 仪表盘 ================= -->
@@ -202,25 +203,35 @@
     </div>
   </section>
 
-  <!-- ================= 引擎 ================= -->
-  <section class="view" id="view-engine">
-    <h2>vLLM 引擎</h2>
-    <div class="sub">把 vLLM 的开源项目文件拉到 NvLLM 自己的隔离环境里（不污染系统环境）</div>
-    <div class="card">
-      <b style="font-size:13.5px">隔离环境</b>
-      <div id="engine-info" style="margin-top:10px"><div class="hint">加载中…</div></div>
-    </div>
+  <!-- ================= 组件（0.11.0：NvLLM 拉入自身隔离环境的部分） ================= -->
+  <section class="view" id="view-components">
+    <h2>组件</h2>
+    <div class="sub">NvLLM 本身是纯模型服务 — 不内置推理引擎、不内置下载工具。从这里把最新稳定版拉入 NvLLM 自己的隔离环境（不污染系统环境）</div>
     <div class="card">
       <div class="row" style="margin-bottom:10px">
-        <b style="font-size:13.5px">拉取 vLLM 源码</b>
-        <input type="text" id="engine-ref" placeholder="版本或分支（留空 = 默认 main）" style="flex:1;min-width:200px">
+        <b style="font-size:13.5px">隔离 venv</b>
+        <code id="comp-venv" style="font-size:12px">…</code>
       </div>
-      <label class="mirror-opt" style="margin-bottom:12px"><input type="checkbox" id="engine-install" checked><span><b>同时安装到隔离环境</b> <span class="hint">— pip install -e 到 NvLLM 专属 venv（编译内核，需数分钟）</span></span></label>
-      <div class="row">
-        <button class="btn primary" id="engine-pull">拉取</button>
-        <span class="hint" id="engine-msg"></span>
+      <div id="comp-cards"><div class="hint">加载中…</div></div>
+    </div>
+    <div class="card">
+      <b style="font-size:13.5px">安装任务</b>
+      <div id="comp-jobs" style="margin-top:12px"><div class="empty">暂无组件安装任务</div></div>
+    </div>
+  </section>
+
+  <!-- ================= 日志 ================= -->
+  <section class="view" id="view-logs">
+    <h2>日志</h2>
+    <div class="sub">服务日志 + 各模型 worker 日志（nvllm logs 的 Web 版）</div>
+    <div class="card">
+      <div class="row" style="margin-bottom:10px">
+        <select id="log-name" style="flex:1;min-width:240px"></select>
+        <input type="number" id="log-lines" value="200" min="1" max="1000" style="width:90px">
+        <button class="btn sm" id="log-refresh">读取</button>
+        <button class="btn sm" id="log-refresh-file">↻ 重新列出</button>
       </div>
-      <div id="engine-jobs" style="margin-top:12px"><div class="empty">暂无引擎任务</div></div>
+      <pre id="log-tail" style="background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px;font-size:12px;line-height:1.5;max-height:480px;overflow:auto;margin:0">（选择一个日志文件后点「读取」）</pre>
     </div>
   </section>
 </main>
@@ -286,6 +297,8 @@ async function dash() {
       [m.total || 0, "模型总数（缓存）", ""],
       [m.supported != null ? m.supported : "—", "可服务", "b"],
       [m.decision != null ? m.decision : "—", "决策模型", "b"],
+      [m.nvfp4 != null ? m.nvfp4 : "—", "NVFP4", "b"],
+      [m.mtp != null ? m.mtp : "—", "MTP 头", "b"],
       [g.name || "未知", "GPU", "b"],
       [router.enabled ? "开" : "关", "AutoRouter", ""],
       [sv.active ? "运行中" : "已停止", "常驻服务", "b"],
@@ -480,56 +493,85 @@ async function probe() {
   }
 }
 
-// ---- engine (vLLM sources in the isolated environment) ----
-async function loadEngine() {
+// ---- components (the pieces NvLLM pulls into its own environment, 0.11.0) ----
+async function loadComponents() {
   try {
-    const r = await api("/api/engine");
-    const e = (r.engine || {});
-    const src = e.source || {};
-    const inst = e.installed || {};
-    const rows = [
-      ["隔离环境根目录", e.root || "—"],
-      ["专属 venv", e.venv || "—"],
-      ["vLLM 源码", src.present ? (src.path + (src.ref ? "  @ " + src.ref : "")) : "尚未拉取"],
-      ["已安装 vLLM", inst.version || "—"],
-    ];
-    $("engine-info").innerHTML = '<table><tbody>' + rows.map(x =>
-      "<tr><td style=\"width:190px;color:var(--muted)\">" + esc(x[0]) + "</td><td><code>" + esc(x[1]) + "</code></td></tr>"
-    ).join("") + "</tbody></table>";
+    const r = await api("/api/components");
+    const comps = r.components || {};
+    $("comp-venv").textContent = r.venv || "—";
+    const el = $("comp-cards");
+    el.innerHTML = ["hf-cli", "vllm", "vllm-omni"].filter(k => comps[k]).map(k => {
+      const c = comps[k];
+      const state = c.version
+        ? (c.latest && c.latest !== c.version
+            ? '<span class="badge run">已安装 ' + esc(c.version) + ' · 最新稳定 ' + esc(c.latest) + '</span>'
+            : '<span class="badge ok">已安装 ' + esc(c.version) + '</span>')
+        : '<span class="badge err">未安装</span>';
+      const hint = c.latest ? " · 最新稳定 " + esc(c.latest) + "（未安装）" : "";
+      return '<div style="border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin-bottom:8px;background:var(--panel2)">' +
+        '<div class="row"><code style="font-size:13px">' + esc(k) + "</code>" + state +
+        '<span style="margin-left:auto"><button class="btn sm" onclick="installComponent(' + JSON.stringify(k).replace(/"/g, "&quot;") + ')">' +
+        (c.version ? "升级到最新稳定版" : "安装最新稳定版") + "</button></span></div>" +
+        '<div class="hint" style="margin-top:4px">' + esc(c.desc || "") + hint + "</div>" +
+        "</div>";
+    }).join("") || '<div class="empty">无组件信息</div>';
   } catch (e) {
-    $("engine-info").innerHTML = '<div class="err-msg">' + esc(e.message) + "</div>";
+    $("comp-cards").innerHTML = '<div class="err-msg">' + esc(e.message) + "</div>";
   }
 }
-async function loadEngineJobs() {
+async function installComponent(name) {
   try {
-    const r = await api("/api/engine/jobs");
+    await api("/api/components/install", { method: "POST", body: JSON.stringify({ component: name }), headers: {"Content-Type":"application/json"} });
+    toast("已开始安装 " + name + "（任务在服务中运行）");
+    loadComponentJobs();
+  } catch (e) { toast("失败：" + e.message); }
+}
+async function loadComponentJobs() {
+  try {
+    const r = await api("/api/components/jobs");
     const jobs = (r.jobs || []).slice().reverse();
-    if (!jobs.length) { $("engine-jobs").innerHTML = '<div class="empty">暂无引擎任务</div>'; return; }
-    $("engine-jobs").innerHTML = jobs.map(x => {
+    if (!jobs.length) { $("comp-jobs").innerHTML = '<div class="empty">暂无组件安装任务</div>'; return; }
+    $("comp-jobs").innerHTML = jobs.map(x => {
       const badge = x.status === "done" ? '<span class="badge ok">完成</span>'
-        : x.status === "error" ? '<span class="badge err">失败</span>'
-        : '<span class="badge run">进行中</span>';
-      const detail = x.status === "error" ? esc(x.error || "") : esc(x.progress || "");
+        : x.status === "failed" ? '<span class="badge err">失败</span>'
+        : '<span class="badge run">安装中</span>';
+      const detail = x.status === "failed" ? (x.error || "") : (x.phase + " · " + (x.progress || ""));
       return '<div style="border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin-bottom:8px;background:var(--panel2)">' +
-        '<div class="row"><code style="font-size:12.5px">' + esc(x.id + " · " + (x.ref || "default")) + "</code>" + badge + "</div>" +
-        '<div class="hint" style="margin-top:6px">' + detail + "</div></div>";
+        '<div class="row"><code style="font-size:12.5px">' + esc(x.component + (x.spec ? " · " + x.spec : "")) + "</code>" + badge +
+        '<span class="tag">' + (x.seconds || 0) + "s</span></div>" +
+        '<div class="hint" style="margin-top:6px">' + esc(detail) + "</div></div>";
     }).join("");
   } catch (e) {
-    $("engine-jobs").innerHTML = '<div class="err-msg">' + esc(e.message) + "</div>";
+    $("comp-jobs").innerHTML = '<div class="err-msg">' + esc(e.message) + "</div>";
   }
 }
-$("engine-pull").onclick = async () => {
-  const ref = $("engine-ref").value.trim();
-  const install = $("engine-install").checked;
-  $("engine-msg").textContent = "正在启动…";
+
+// ---- logs (service + worker logs, parallel to the nvllm logs command) ----
+async function loadLogFiles() {
   try {
-    await api("/api/engine/pull", { method: "POST", body: JSON.stringify({ ref: ref || null, install: install }), headers: {"Content-Type":"application/json"} });
-    $("engine-msg").textContent = "已启动（引擎任务在服务中运行）";
-    loadEngineJobs();
+    const d = await api("/api/logs");
+    const files = d.files || [];
+    const sel = $("log-name");
+    sel.innerHTML = files.length
+      ? files.map(f => '<option value="' + esc(f.name) + '">' + esc(f.name) + " · " + humanBytes(f.bytes) + "</option>").join("")
+      : '<option value="">（没有日志文件）</option>';
+    if (files.length) tailLog();
   } catch (e) {
-    $("engine-msg").textContent = "失败: " + e.message;
+    $("log-tail").textContent = "读取失败：" + e.message;
   }
-};
+}
+async function tailLog() {
+  const name = $("log-name").value;
+  if (!name) return;
+  const lines = Math.max(1, Math.min(1000, parseInt($("log-lines").value, 10) || 200));
+  try {
+    const d = await api("/api/logs?name=" + encodeURIComponent(name) + "&lines=" + lines);
+    $("log-tail").textContent = (d.lines || []).join("\n") || "（空）";
+    $("log-tail").scrollTop = $("log-tail").scrollHeight;
+  } catch (e) { $("log-tail").textContent = "读取失败：" + e.message; }
+}
+$("log-refresh").onclick = tailLog;
+$("log-refresh-file").onclick = loadLogFiles;
 
 // ---- init + polling ----
 async function init() {
@@ -542,10 +584,11 @@ async function init() {
   updatePullMirrorTag();
   loadMirror();
   renderJobs($("pull-jobs"), false);
-  loadEngine();
-  loadEngineJobs();
+  loadComponents();
+  loadComponentJobs();
+  loadLogFiles();
   setInterval(dash, 10000);
-  pollTimer = setInterval(() => { renderJobs($("pull-jobs"), false); renderJobs($("dash-jobs"), true); loadEngineJobs(); }, 3000);
+  pollTimer = setInterval(() => { renderJobs($("pull-jobs"), false); renderJobs($("dash-jobs"), true); loadComponentJobs(); loadComponents(); }, 3000);
 }
 init();
 </script>

@@ -181,3 +181,144 @@ def test_by_name_variants(fake_hub):
     assert by_name(catalog, "TinyLM").repo == "acme/TinyLM"
     # unknown
     assert by_name(catalog, "nope/Nope") is None
+
+
+# ---- NVFP4 quantization detection + MTP head ----------------------------------
+
+import json
+
+_BASE_CFG = {
+    "architectures": ["TinyLMForCausalLM"],
+    "model_type": "tinylm",
+    "hidden_size": 128,
+    "num_hidden_layers": 2,
+    "vocab_size": 512,
+}
+
+
+def _nvfp4_model(fake_hub, name, cfg, index_names=None):
+    """Add one servable model to the fake hub with the given config dict.
+
+    ``index_names`` optionally writes a model.safetensors.index.json whose
+    weight_map carries those tensor names (the no-config scale-signal path).
+    Reuses the fixture ref sha so the snapshot dir sits on the same ref.
+    """
+    mdir = fake_hub / f"models--acme--{name}"
+    (mdir / "refs").mkdir(parents=True)
+    sha = (fake_hub / "models--acme--TinyLM" / "refs" / "main").read_text().strip()
+    snap = mdir / "snapshots" / sha
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text(json.dumps(cfg))
+    (snap / "model.safetensors").write_bytes(b"\0" * 1024)
+    if index_names is not None:
+        (snap / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {n: "model.safetensors" for n in index_names}})
+        )
+    return next(m for m in discover(fake_hub) if m.repo == "acme/" + name)
+
+
+def _cfg(quantization_config=None, **extra):
+    cfg = dict(_BASE_CFG)
+    if quantization_config is not None:
+        cfg["quantization_config"] = quantization_config
+    cfg.update(extra)
+    return cfg
+
+
+def test_quant_nvfp4_modelopt_shape(fake_hub):
+    """quant_algo:NVFP4 + quant_method:modelopt (the classic NVIDIA shape)."""
+    m = _nvfp4_model(fake_hub, "Q8", _cfg({
+        "quant_algo": "NVFP4",
+        "quant_method": "modelopt",
+        "config_groups": {"group_0": {"weights": {"num_bits": 4, "type": "float"}}},
+    }))
+    assert m.quantization == "nvfp4"
+
+
+def test_quant_w4a16_nvfp4_shape(fake_hub):
+    m = _nvfp4_model(fake_hub, "D4", _cfg({"quant_algo": "W4A16_NVFP4", "quant_method": "modelopt"}))
+    assert m.quantization == "nvfp4"
+
+
+def test_quant_mixed_precision_modelopt_shape(fake_hub):
+    """MIXED_PRECISION: the NVFP4 weight group must win over the FP8 group."""
+    m = _nvfp4_model(fake_hub, "M27", _cfg({
+        "quant_algo": "MIXED_PRECISION",
+        "quant_method": "modelopt",
+        "config_groups": {
+            "group_0": {"weights": {"num_bits": 8, "type": "float"}, "input_activations": {"num_bits": 8, "type": "float"}},
+            "group_1": {"weights": {"num_bits": 4, "type": "float", "group_size": 16}},
+        },
+    }))
+    assert m.quantization == "nvfp4"
+
+
+def test_quant_mixed_precision_without_nvfp4_group_is_not_nvfp4(fake_hub):
+    """An all-FP8 mixed checkpoint must NOT be misread as NVFP4."""
+    m = _nvfp4_model(fake_hub, "F8", _cfg({
+        "quant_algo": "MIXED_PRECISION",
+        "quant_method": "modelopt",
+        "config_groups": {"group_0": {"weights": {"num_bits": 8, "type": "float"}}},
+    }))
+    assert m.quantization == "mixed_precision"
+
+
+def test_quant_compressed_tensors_nvfp4_group(fake_hub):
+    m = _nvfp4_model(fake_hub, "E8", _cfg({
+        "quant_method": "compressed-tensors",
+        "config_groups": {"nvfp4": {"format": "nvfp4-pack-quantized"}},
+    }))
+    assert m.quantization == "nvfp4"
+
+
+def test_quant_no_config_but_nvfp4_scale_tensors(fake_hub):
+    """No quantization_config at all - the NVFP4 scale-tensor signature in the
+    weight index is what identifies the checkpoint."""
+    m = _nvfp4_model(
+        fake_hub,
+        "L70",
+        _cfg(),
+        index_names=[
+            "model.layers.0.mlp.down_proj.weight",
+            "model.layers.0.mlp.down_proj.weight_scale",
+            "model.layers.0.mlp.down_proj.weight_scale_2",
+            "model.layers.0.mlp.down_proj.input_scale",
+        ],
+    )
+    assert m.quantization == "nvfp4"
+
+
+def test_quant_no_config_generic_scale_tensors_is_not_nvfp4(fake_hub):
+    """A bare weight_scale (FP8-style) without the NVFP4 signature stays blank."""
+    m = _nvfp4_model(
+        fake_hub,
+        "G8",
+        _cfg(),
+        index_names=["model.layers.0.mlp.down_proj.weight", "model.layers.0.mlp.down_proj.weight_scale"],
+    )
+    assert m.quantization == ""
+
+
+def test_quant_plain_model_stays_blank(fake_hub):
+    catalog = next(m for m in discover(fake_hub) if m.repo == "acme/TinyLM")
+    assert catalog.quantization == ""
+
+
+def test_mtp_head_detected_from_top_level_keys(fake_hub):
+    """mtp_num_hidden_layers / mtp_use_dedicated_embeddings (NVIDIA + decision families)."""
+    m = _nvfp4_model(fake_hub, "MT1", _cfg(None, mtp_num_hidden_layers=1))
+    assert m.has_mtp is True
+    plain = next(m2 for m2 in discover(fake_hub) if m2.repo == "acme/TinyLM")
+    assert plain.has_mtp is False
+
+
+def test_mtp_head_detected_from_other_marker_keys(fake_hub):
+    for key in ("mtp_layers_block_type", "mtp_block_configs", "mtp_hybrid_override_pattern"):
+        m = _nvfp4_model(fake_hub, "MTP-" + key[:10], _cfg(None, **{key: "x"}))
+        assert m.has_mtp is True, key
+
+
+def test_mtp_head_detected_in_text_config(fake_hub):
+    cfg = {"text_config": {"architectures": ["TinyLMForCausalLM"], "model_type": "tinylm", "mtp_num_hidden_layers": 1, "hidden_size": 128, "num_hidden_layers": 2, "vocab_size": 512}}
+    m = _nvfp4_model(fake_hub, "MT2", cfg)
+    assert m.has_mtp is True

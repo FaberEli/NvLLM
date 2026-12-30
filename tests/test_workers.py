@@ -455,3 +455,163 @@ def test_inflight_blocks_reap(tmp_path, fake_vllm, fake_hub):
         assert cur is None or cur.state == STATE_STOPPED
 
     run_scenario(mgr, scenario)
+
+
+# ---- NVFP4 worker flags (the GB10-tuned serve command) --------------------------
+
+
+def _nvfp4_info(tmp_path, quantization="nvfp4", has_mtp=False, model_type="tinylm",
+                architectures=("TinyLMForCausalLM",)):
+    import json
+
+    from nvllm_service.catalog import ModelInfo
+
+    mdir = tmp_path / "hub" / f"models--acme--Nv{quantization}x{int(has_mtp)}-{model_type}"
+    sha = "c" * 40
+    (mdir / "refs").mkdir(parents=True)
+    (mdir / "refs" / "main").write_text(sha)
+    snap = mdir / "snapshots" / sha
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text(json.dumps({
+        "architectures": list(architectures),
+        "model_type": model_type,
+        "quantization_config": {"quant_algo": "NVFP4", "quant_method": "modelopt"},
+        "mtp_num_hidden_layers": 1 if has_mtp else 0,
+    }))
+    return ModelInfo(
+        repo="acme/NvFP4",
+        tag="main",
+        commit=sha,
+        snapshot_dir=str(snap),
+        model_type=model_type,
+        architectures=list(architectures),
+        quantization=quantization,
+        has_mtp=has_mtp,
+    )
+
+
+def test_serve_cmd_plain_model_has_no_nvfp4_flags(tmp_path, monkeypatch):
+    from nvllm_service.config import Settings
+    from nvllm_service.workers import _serve_cmd
+
+    info = _nvfp4_info(tmp_path, quantization="")
+    s = Settings()
+    cmd, omni = _serve_cmd(info, s, 12345)
+    assert omni is False
+    for flag in ("--load-format", "--async-scheduling", "--max-num-batched-tokens", "--speculative-config"):
+        assert flag not in cmd
+
+
+def test_serve_cmd_nvfp4_applies_fastload_and_throughput(tmp_path, monkeypatch):
+    """NVFP4 + fastsafetensors in the venv -> the reference GB10 flag set (no MTP head -> no spec)."""
+    from nvllm_service.config import Settings
+    from nvllm_service.workers import _serve_cmd
+
+    monkeypatch.setattr(workers_mod, "_fastsafe_available", lambda: True)
+    info = _nvfp4_info(tmp_path)
+    s = Settings()
+    cmd, omni = _serve_cmd(info, s, 12345)
+    assert omni is False
+    assert "--load-format" in cmd and cmd[cmd.index("--load-format") + 1] == "fastsafetensors"
+    assert "--async-scheduling" in cmd
+    assert "--max-num-batched-tokens" in cmd and cmd[cmd.index("--max-num-batched-tokens") + 1] == "8192"
+    assert "--speculative-config" not in cmd  # no MTP head on this model
+
+
+def test_serve_cmd_nvfp4_enables_mtp_spec_when_head_present(tmp_path, monkeypatch):
+    """MTP head + auto speculative -> --speculative-config JSON with method mtp."""
+    import json
+
+    from nvllm_service.config import Settings
+    from nvllm_service.workers import _serve_cmd
+
+    monkeypatch.setattr(workers_mod, "_fastsafe_available", lambda: True)
+    info = _nvfp4_info(tmp_path, has_mtp=True)
+    cmd, _ = _serve_cmd(info, Settings(), 12345)
+    assert "--speculative-config" in cmd
+    spec = json.loads(cmd[cmd.index("--speculative-config") + 1])
+    assert spec == {"method": "mtp", "num_speculative_tokens": 3}
+
+
+def test_serve_cmd_nvfp4_speculative_off_disables_spec(tmp_path, monkeypatch):
+    from nvllm_service.config import Settings
+    from nvllm_service.workers import _serve_cmd
+
+    monkeypatch.setattr(workers_mod, "_fastsafe_available", lambda: True)
+    info = _nvfp4_info(tmp_path, has_mtp=True)
+    cmd, _ = _serve_cmd(info, Settings(worker_speculative="off"), 12345)
+    assert "--speculative-config" not in cmd
+
+
+def test_serve_cmd_judge_gets_no_nvfp4_flags(tmp_path, monkeypatch):
+    """The Router judge stays a plain worker - no tuning flags (keeps it lean)."""
+    from nvllm_service.config import Settings
+    from nvllm_service.workers import _serve_cmd
+
+    monkeypatch.setattr(workers_mod, "_fastsafe_available", lambda: True)
+    info = _nvfp4_info(tmp_path, has_mtp=True)
+    cmd, _ = _serve_cmd(info, Settings(), 12345, is_judge=True)
+    for flag in ("--load-format", "--async-scheduling", "--max-num-batched-tokens", "--speculative-config"):
+        assert flag not in cmd
+
+
+def test_serve_cmd_omni_gets_no_nvfp4_flags(tmp_path, monkeypatch):
+    """Omni-modality models go to vllm-omni - the NVFP4 flag set is plain-vllm only."""
+    from nvllm_service.config import Settings
+    from nvllm_service.workers import _serve_cmd
+
+    monkeypatch.setattr(workers_mod, "_fastsafe_available", lambda: True)
+    info = _nvfp4_info(tmp_path, model_type="omni", architectures=("OmniForConditionalGeneration",), has_mtp=True)
+    cmd, omni = _serve_cmd(info, Settings(), 12345)
+    assert omni is True and "--omni" in cmd
+    for flag in ("--load-format", "--async-scheduling", "--max-num-batched-tokens", "--speculative-config"):
+        assert flag not in cmd
+
+
+def test_serve_cmd_load_format_auto_without_fastsafe_skips_flag(tmp_path, monkeypatch):
+    """auto + no fastsafetensors in the venv -> let vllm auto-detect (no flag)."""
+    from nvllm_service.config import Settings
+    from nvllm_service.workers import _serve_cmd
+
+    monkeypatch.setattr(workers_mod, "_fastsafe_available", lambda: False)
+    info = _nvfp4_info(tmp_path)
+    cmd, _ = _serve_cmd(info, Settings(), 12345)
+    assert "--load-format" not in cmd
+    assert "--async-scheduling" in cmd  # the throughput flags still apply
+
+
+def test_serve_cmd_load_format_explicit_passthrough(tmp_path, monkeypatch):
+    """An explicit NVLLM_LOAD_FORMAT value is passed through verbatim."""
+    from nvllm_service.config import Settings
+    from nvllm_service.workers import _serve_cmd
+
+    monkeypatch.setattr(workers_mod, "_fastsafe_available", lambda: False)
+    info = _nvfp4_info(tmp_path)
+    s = Settings(worker_load_format="safetensors", worker_max_batched_tokens=4096, worker_spec_tokens=5)
+    cmd, _ = _serve_cmd(info, s, 12345)
+    assert cmd[cmd.index("--load-format") + 1] == "safetensors"
+    assert cmd[cmd.index("--max-num-batched-tokens") + 1] == "4096"
+
+
+def test_serve_cmd_extra_args_come_last(tmp_path, monkeypatch):
+    """User extra args are appended after the NVFP4 flags so they can override."""
+    from nvllm_service.config import Settings
+    from nvllm_service.workers import _serve_cmd
+
+    monkeypatch.setattr(workers_mod, "_fastsafe_available", lambda: True)
+    info = _nvfp4_info(tmp_path)
+    s = Settings(worker_extra_args=["--max-num-batched-tokens", "1024"])
+    cmd, _ = _serve_cmd(info, s, 12345)
+    assert cmd[-2:] == ["--max-num-batched-tokens", "1024"]
+
+
+def test_fastsafe_available_scans_running_venv(tmp_path, monkeypatch):
+    """_fastsafe_available reflects the running interpreter site-packages (no import)."""
+    import sysconfig
+
+    from nvllm_service.workers import _fastsafe_available
+
+    assert _fastsafe_available() in (True, False)  # pure probe, never raises
+    lib = sysconfig.get_paths().get("purelib", "")
+    monkeypatch.setattr(sysconfig, "get_paths", lambda: {"purelib": str(tmp_path / "empty")})
+    assert _fastsafe_available() is False

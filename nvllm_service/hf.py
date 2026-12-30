@@ -1,16 +1,17 @@
 """HuggingFace Hub integration: mirrors, download, and cache management.
 
 This is the client-side half of the "nvllm pull" command and the WebUI's
-model pages. It talks to the Hub through "huggingface_hub" (the same library
-the HF CLI uses), so "NvLLM integrates the HF CLI" means: the Hub CLI's
-download engine, driven by NvLLM's own mirror config.
+model pages. NvLLM ships no download library of its own — the download is
+the "hf" CLI (huggingface_hub) that the user pulls into NvLLM's isolated
+environment (components.py); NvLLM drives it as a subprocess with its own
+mirror config.
 
 Design notes
 ------------
-* No env mutation. The mirror is passed per call via snapshot_download
-  (endpoint=...) / HfApi (endpoint=...) — never via HF_ENDPOINT, so a stale
-  env var cannot shadow the user's setting and a download started from the
-  WebUI cannot leak its endpoint into other processes.
+* The mirror travels in the CHILD env only (HF_ENDPOINT=<chosen mirror>),
+  never in the service process: a stale env var cannot shadow the user's
+  setting, and a download started from the WebUI cannot leak its endpoint
+  into other processes.
 * Mirror config lives in "<state_dir>/hf.json" (the same state dir the server
   uses), so the WebUI and the CLI share one source of truth:
 
@@ -32,6 +33,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -172,56 +175,163 @@ def _probe_all(cfg: dict, timeout: float = 5.0) -> list[dict]:
     return [r for r in results if r["ok"]]
 
 
-# ---- download (progress hook) ---------------------------------------------------
+# ---- download (the "hf" CLI subprocess) -----------------------------------------
 
 
-def make_progress_class(hook: ProgressFn | None):
-    """A tqdm subclass that forwards progress to the hook.
+def _hf_bin() -> str:
+    """The "hf" executable next to the running interpreter (the isolated venv).
 
-    snapshot_download builds its bars via tqdm_class(desc=..., total=...,
-    unit=...); each bar's update() calls hook({'desc','done','total'}).
-    hook None -> plain tqdm behaviour (still safe).
+    NvLLM pulls huggingface_hub in as the "hf-cli" component; this resolves
+    that copy so the service never touches the system Python. Falls back to
+    PATH (missing then gives a clear, actionable error from the CLI).
     """
-    from tqdm import tqdm
+    cand = os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "hf")
+    if os.path.exists(cand):
+        return cand
+    return "hf"  # fall back to PATH
 
-    class _Bar(tqdm):
-        def __init__(self, *args, **kwargs) -> None:
-            super().__init__(*args, **kwargs)
-            self._hook = hook
 
-        def update(self, n: float = 1) -> float:
-            r = super().update(n)
-            if self._hook is not None:
+def build_download_cmd(hf_bin: str, repo_id: str, revision: str,
+                       cache_dir: str | Path, *, max_workers: int = 8) -> list[str]:
+    """The "hf download" argv (pure — the tests assert the shape)."""
+    return [
+        hf_bin, "download", repo_id,
+        "--revision", revision,
+        "--cache-dir", str(cache_dir),
+        "--max-workers", str(max_workers),
+    ]
+
+
+def _run_hf(cmd: list[str], env: dict[str, str], on_poll=None,
+            poll_interval: float = 0.2) -> tuple[int, str]:
+    """The subprocess seam: run "hf" to completion.
+
+    on_poll() is called roughly every poll_interval seconds while the child
+    runs (progress sampling); exceptions inside it are swallowed. Returns
+    (returncode, combined output text).
+    """
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace")
+
+    chunks: list[str] = []
+
+    def _drain() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            chunks.append(line)
+
+    drainer = threading.Thread(target=_drain, daemon=True)
+    drainer.start()
+    while proc.poll() is None:
+        time.sleep(poll_interval)
+        if on_poll is not None:
+            try:
+                on_poll()
+            except Exception:
+                pass
+    proc.wait()
+    drainer.join(timeout=5)
+    return proc.returncode, "".join(chunks)
+
+
+def _count_files(repo_dir: Path) -> int:
+    """Snapshot files present so far (the entries under snapshots/)."""
+    if not repo_dir.is_dir():
+        return 0
+    snaps = repo_dir / "snapshots"
+    if not snaps.is_dir():
+        return 0
+    n = 0
+    for p in snaps.rglob("*"):
+        try:
+            if p.is_symlink() or p.is_file():
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
+def _download_bytes(repo_dir: Path) -> int:
+    """Bytes downloaded so far — the blobs dir only (snapshot entries are
+    symlinks into it; counting them too would double the size)."""
+    blobs = repo_dir / "blobs"
+    if not blobs.is_dir():
+        return 0
+    total = 0
+    for p in blobs.rglob("*"):
+        try:
+            if p.is_file() and not p.is_symlink():
+                total += p.lstat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def _resolve_snapshot_dir(repo_dir: Path, revision: str) -> Path | None:
+    """The snapshot dir a revision landed in: refs/<rev> names the sha
+    (branches and commits live flat, tags under tags/); with no ref file
+    available, the newest snapshots dir (a single-revision cache)."""
+    refs = repo_dir / "refs"
+    if refs.is_dir():
+        for cand in (refs / revision, refs / f"tags/{revision}",
+                     refs / f"commits/{revision}"):
+            if cand.is_file():
                 try:
-                    self._hook({"desc": str(self.desc or ""), "done": int(self.n), "total": self.total})
-                except Exception:
-                    pass
-            return r
-
-    return _Bar
+                    sha = cand.read_text(encoding="utf-8").strip()
+                except OSError:
+                    sha = ""
+                if sha:
+                    d = repo_dir / "snapshots" / sha
+                    if d.is_dir():
+                        return d
+    snaps = repo_dir / "snapshots"
+    if snaps.is_dir():
+        dirs = [d for d in snaps.iterdir() if d.is_dir()]
+        if dirs:
+            return max(dirs, key=lambda d: d.stat().st_mtime)
+    return None
 
 
 def download(repo_id: str, revision: str, cache_dir: str | Path, endpoint: str,
              *, on_progress: ProgressFn | None = None, token: str | None = None,
              max_workers: int = 8) -> str:
-    """Download (or verify) a model snapshot into the HF cache.
+    """Download (or verify) a model snapshot via the "hf" CLI.
 
-    Returns the snapshot directory. on_progress receives {'desc','done','total'}
-    as the download bars advance (called from worker threads — keep it cheap
-    and thread-safe; the caller aggregates).
+    The child process is the "hf" from NvLLM's isolated venv; the chosen
+    mirror goes into the CHILD env as HF_ENDPOINT (never into the service
+    process), the cache target as --cache-dir (NvLLM's own hub root).
+
+    Returns the snapshot directory. on_progress (if given) is called with
+    {'files', 'bytes'} sampled while the child runs (from this thread — keep
+    it cheap; the caller aggregates under its lock).
     """
-    from huggingface_hub import snapshot_download
+    cache_dir = Path(cache_dir)
+    repo_dir = cache_dir / f"models--{repo_id.replace('/', '--')}"
 
-    path = snapshot_download(
-        repo_id,
-        revision=revision,
-        cache_dir=str(cache_dir),
-        endpoint=endpoint,
-        token=token,
-        max_workers=max_workers,
-        tqdm_class=make_progress_class(on_progress),
-    )
-    return str(path)
+    env = dict(os.environ)
+    env["HF_ENDPOINT"] = (endpoint or OFFICIAL_ENDPOINT).rstrip("/")
+    if token:
+        env["HF_TOKEN"] = token
+
+    def on_poll() -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress({"files": _count_files(repo_dir),
+                         "bytes": _download_bytes(repo_dir)})
+        except Exception:
+            pass
+
+    cmd = build_download_cmd(_hf_bin(), repo_id, revision, cache_dir,
+                             max_workers=max_workers)
+    rc, out = _run_hf(cmd, env, on_poll=on_poll)
+    if rc != 0:
+        tail = "\n".join(out.splitlines()[-12:])
+        raise RuntimeError(f"hf download failed (rc={rc}): {tail or 'no output'}")
+    snap = _resolve_snapshot_dir(repo_dir, revision)
+    if snap is None:
+        raise RuntimeError(f"hf download exited 0 but no snapshot dir appeared under {repo_dir}")
+    return str(snap)
 
 
 # ---- cache listing / deletion ---------------------------------------------------
@@ -279,40 +389,15 @@ def remove_from_cache(cache_dir: str | Path, repo: str) -> str:
     return str(target)
 
 
-def info(repo_id: str, endpoint: str, *, timeout: float = 10.0, token: str | None = None) -> dict:
-    """Hub-side metadata for a repo (total size, stats) — used by pull."""
-    del timeout  # HfApi applies its own timeout
-    from huggingface_hub import HfApi
-
-    api = HfApi(endpoint=endpoint.rstrip("/"), token=token)
-    mi = api.model_info(repo_id)
-    total = 0
-    try:
-        for f in mi.siblings:
-            if f.size is not None:
-                total += int(f.size)
-    except Exception:
-        total = 0
-    return {
-        "repo": repo_id,
-        "sha": (mi.sha or "")[:12],
-        "downloads": int(mi.downloads or 0),
-        "likes": int(mi.likes or 0),
-        "size_bytes": total,
-        "last_modified": str(mi.lastCommit or ""),
-    }
-
-
 # ---- download jobs (run in the resident service; polled by CLI + WebUI) -----------
 
 
 class PullJob:
     """One background model download.
 
-    Progress is aggregated from the tqdm bars snapshot_download builds:
-    "Fetching N files" sets the file count, "Downloading bytes" is the total
-    bytes stream (done is running bytes). The lock makes to_api() safe while
-    the worker threads update.
+    Progress is sampled from the cache while the "hf" child runs: files is
+    the count of snapshot entries, bytes the size of the blobs dir. The
+    lock makes to_api() safe while the job thread updates.
     """
 
     _counter = 0
@@ -350,16 +435,9 @@ class PullJob:
 
     def _run(self) -> None:
         def on_progress(info: dict) -> None:
-            desc = info["desc"]
             with self._lock:
-                if desc.startswith("Fetching"):
-                    if info["total"]:
-                        self.files_total = int(info["total"])
-                    self.files_done = int(info["done"])
-                elif "Downloading bytes" in desc:
-                    if info["total"]:
-                        self.bytes_total = int(info["total"])
-                    self.bytes_done = max(self.bytes_done, int(info["done"]))
+                self.files_done = max(self.files_done, int(info.get("files") or 0))
+                self.bytes_done = max(self.bytes_done, int(info.get("bytes") or 0))
 
         try:
             self.snapshot_dir = download(
@@ -368,7 +446,6 @@ class PullJob:
             )
             with self._lock:
                 self.status = "done"
-                self.files_done = self.files_total
                 self.finished_at = time.time()
                 hook = self.on_done
             if hook is not None:

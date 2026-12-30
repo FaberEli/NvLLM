@@ -16,6 +16,8 @@ def test_doctor_shape(client, settings):
     assert m["total"] == 4  # fake hub: TinyLM, Embedder, WanVideo, DecisionLM
     assert m["supported"] == 3  # WanVideo is unsupported
     assert m["decision"] == 1  # DecisionLM carries model_router.yaml
+    assert m["nvfp4"] == 0  # no NVFP4 shape in the fake hub
+    assert m["mtp"] == 0  # no MTP head in the fake hub
     assert m["loaded"] == []
     assert d["workers"] == []
     # no judge configured in this app

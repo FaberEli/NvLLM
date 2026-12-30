@@ -5,16 +5,18 @@
 #
 # Downloads the small release tarball (nvllm source + installer, a few MB),
 # extracts it, and runs the bundled installer. The installer builds a venv and
-# `pip install`s the vLLM engine (vllm==pin → pulls torch+CUDA, ~3-4 GB, one-time)
-# plus nvllm — so the target needs network + Python 3.11-3.13. (The 0.4.0 release
-# bundled the venv and had to be split across two 2 GB GitHub assets; this one is
-# a single small asset and pulls the engine at install time, Ollama-style.)
+# `pip install`s the pure nvllm service (fastapi/httpx/uvicorn/pydantic — no
+# engine, no download tool) — so the target needs network + Python 3.11-3.13.
+# The pieces the service runs on (HF CLI / vLLM / vLLM-Omni) are pulled into
+# NvLLM's own venv AFTER `nvllm start`, via the TUI/WebUI「组件」 or
+# `nvllm components install ...`. (The 0.4.0 release bundled the venv and had
+# to be split across two 2 GB GitHub assets; this one is a single small asset.)
 #
 # Needs on the target: bash, curl, tar, aarch64 linux + CUDA GPU, network access
-# to PyPI, and ~15 GB free disk (the vLLM engine + torch download).
+# to PyPI, and a few GB free disk (the venv; the engine and models arrive later as component/pull).
 #
 # Environment:
-#   NVLLM_VERSION        release version to install (default: 0.10.0)
+#   NVLLM_VERSION        release version to install (default: 0.12.0)
 #   NVLLM_RELEASE_URL    full tarball URL (overrides NVLLM_VERSION / BASE; must be a single file)
 #   NVLLM_RELEASE_BASE   download base (default: GitHub releases of FaberEli/NvLLM)
 #   NVLLM_HOME           install root (default: ~/.nvllm)
@@ -26,7 +28,7 @@
 
 set -euo pipefail
 
-VERSION="${NVLLM_VERSION:-0.10.0}"
+VERSION="${NVLLM_VERSION:-0.12.0}"
 BASE="${NVLLM_RELEASE_BASE:-https://github.com/FaberEli/NvLLM/releases/download}"
 URL="${NVLLM_RELEASE_URL:-$BASE/$VERSION/nvllm-$VERSION-linux-aarch64.tar.gz}"
 

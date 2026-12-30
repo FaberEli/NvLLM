@@ -139,34 +139,140 @@ def test_probe_endpoint_never_raises(monkeypatch):
     assert ok is False and ms >= 0.0
 
 
-# ---- progress hook -------------------------------------------------------------
+# ---- download via the "hf" CLI (subprocess) -----------------------------------
 
 
-def test_make_progress_class_forwards_updates():
+def test_build_download_cmd_shape():
+    cmd = hf.build_download_cmd("/venv/bin/hf", "acme/TinyLM", "q4", "/hub", max_workers=4)
+    assert cmd == ["/venv/bin/hf", "download", "acme/TinyLM",
+                   "--revision", "q4", "--cache-dir", "/hub", "--max-workers", "4"]
+
+
+def test_hf_bin_prefers_venv_sibling(tmp_path, monkeypatch):
+    b = tmp_path / "bin"
+    b.mkdir()
+    (b / "hf").write_text("#!/bin/sh\n", encoding="utf-8")
+    (b / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(hf.sys, "executable", str(b / "python"))
+    assert hf._hf_bin() == str(b / "hf")
+
+
+def test_hf_bin_falls_back_to_path(monkeypatch):
+    monkeypatch.setattr(hf.os.path, "exists", lambda p: False)
+    assert hf._hf_bin() == "hf"
+
+
+def test_count_files_counts_snapshot_entries(tmp_path):
+    repo = tmp_path / "models--acme--TinyLM"
+    sha = "a" * 40
+    (repo / "snapshots" / sha).mkdir(parents=True)
+    (repo / "snapshots" / sha / "config.json").write_text("{}", encoding="utf-8")
+    (repo / "snapshots" / sha / "model.bin").write_bytes(b"x" * 10)
+    assert hf._count_files(repo) == 2
+    assert hf._count_files(tmp_path / "nope") == 0
+
+
+def test_download_bytes_counts_blobs_only(tmp_path):
+    repo = tmp_path / "models--acme--TinyLM"
+    sha = "a" * 40
+    (repo / "blobs").mkdir(parents=True)
+    (repo / "blobs" / "blob1").write_bytes(b"x" * 100)
+    (repo / "snapshots" / sha).mkdir(parents=True)
+    # snapshot entries that point into blobs must not double the size
+    import os as _os
+    link = repo / "snapshots" / sha / "model.bin"
+    try:
+        _os.symlink(repo / "blobs" / "blob1", link)
+    except OSError:
+        link.write_bytes(b"y" * 5)
+    assert hf._download_bytes(repo) == 100
+
+
+def _fake_snapshot(repo_dir: Path, revision: str = "main") -> Path:
+    sha = "b" * 40
+    (repo_dir / "refs").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "refs" / revision).write_text(sha, encoding="utf-8")
+    (repo_dir / "snapshots" / sha).mkdir(parents=True)
+    (repo_dir / "snapshots" / sha / "config.json").write_text("{}", encoding="utf-8")
+    return repo_dir / "snapshots" / sha
+
+
+def test_download_success_via_hf(tmp_path, monkeypatch):
     events: list[dict] = []
-    cls = hf.make_progress_class(lambda info: events.append(info))
-    bar = cls(desc="Downloading bytes", total=10, unit="B")
-    bar.update(4)
-    bar.update(3)
-    assert [e["desc"] for e in events] == ["Downloading bytes", "Downloading bytes"]
-    assert [e["done"] for e in events] == [4, 7]
-    assert all(e["total"] == 10 for e in events)
+    calls: dict = {}
+
+    def fake_run(cmd, env, on_poll=None, poll_interval=0.2):
+        calls["cmd"] = cmd
+        calls["env"] = env
+        if on_poll is not None:
+            on_poll()
+        _fake_snapshot(tmp_path / "models--acme--TinyLM")
+        return 0, ""
+
+    monkeypatch.setattr(hf, "_run_hf", fake_run)
+    monkeypatch.setattr(hf, "_hf_bin", lambda: "hf")
+    snap = hf.download("acme/TinyLM", "main", tmp_path, "https://mirror.test",
+                       on_progress=lambda info: events.append(info))
+    assert snap.endswith("snapshots" + "/" + "b" * 40)
+    assert calls["cmd"][0] == "hf"
+    assert "acme/TinyLM" in calls["cmd"]
+    assert calls["env"]["HF_ENDPOINT"] == "https://mirror.test"
+    assert "HF_TOKEN" not in calls["env"] or not calls["env"].get("HF_TOKEN")
+    assert any("files" in e and "bytes" in e for e in events)
 
 
-def test_make_progress_class_no_hook_still_works():
-    cls = hf.make_progress_class(None)
-    bar = cls(desc="Fetching 3 files", total=3)
-    bar.update(1)
-    assert bar.n == 1
+def test_download_injects_token_into_child_env_only(tmp_path, monkeypatch):
+    envs = []
+
+    def fake_run(cmd, env, on_poll=None, poll_interval=0.2):
+        envs.append(env)
+        _fake_snapshot(tmp_path / "models--acme--TinyLM")
+        return 0, ""
+
+    monkeypatch.setattr(hf, "_run_hf", fake_run)
+    monkeypatch.setattr(hf, "_hf_bin", lambda: "hf")
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    hf.download("acme/TinyLM", "main", tmp_path, "https://mirror.test", token="tok_123")
+    import os
+    assert envs[0]["HF_ENDPOINT"] == "https://mirror.test"
+    assert envs[0]["HF_TOKEN"] == "tok_123"
+    assert os.environ.get("HF_ENDPOINT") is None  # service env untouched
 
 
-def test_progress_hook_exception_is_swallowed():
-    def bad(info):
-        raise RuntimeError("boom")
+def test_download_failure_raises_with_tail(tmp_path, monkeypatch):
+    def fake_run(cmd, env, on_poll=None, poll_interval=0.2):
+        return 1, "line one\nline two\nerror: 404 Not Found"
 
-    cls = hf.make_progress_class(bad)
-    bar = cls(desc="x", total=1)
-    bar.update(1)  # must not raise
+    monkeypatch.setattr(hf, "_run_hf", fake_run)
+    monkeypatch.setattr(hf, "_hf_bin", lambda: "hf")
+    with pytest.raises(RuntimeError, match="404 Not Found"):
+        hf.download("acme/Gone", "main", tmp_path, "https://hub.test")
+
+
+def test_download_zero_rc_without_snapshot_raises(tmp_path, monkeypatch):
+    monkeypatch.setattr(hf, "_run_hf", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(hf, "_hf_bin", lambda: "hf")
+    with pytest.raises(RuntimeError, match="no snapshot dir"):
+        hf.download("acme/Empty", "main", tmp_path, "https://hub.test")
+
+
+def test_resolve_snapshot_dir_tag_ref(tmp_path):
+    repo = _fake_snapshot(tmp_path / "r", revision="v2.0")
+    assert hf._resolve_snapshot_dir(tmp_path / "r", "v2.0") == repo
+    # no ref file -> fall back to the newest snapshots dir
+    assert hf._resolve_snapshot_dir(tmp_path / "r", "missing") == repo
+    assert hf._resolve_snapshot_dir(tmp_path / "empty", "main") is None
+
+
+def test_resolve_snapshot_dir_fallback_newest(tmp_path):
+    import time as _time
+    repo = tmp_path / "r"
+    (repo / "snapshots" / ("a" * 40)).mkdir(parents=True)
+    (repo / "snapshots" / ("a" * 40) / "old.bin").write_bytes(b"0")
+    (repo / "snapshots" / ("c" * 40)).mkdir(parents=True)
+    _time.sleep(0.05)
+    (repo / "snapshots" / ("c" * 40) / "x").write_bytes(b"0")
+    assert hf._resolve_snapshot_dir(repo, "main") == repo / "snapshots" / ("c" * 40)
 
 
 # ---- download jobs -------------------------------------------------------------
@@ -179,9 +285,8 @@ def test_pull_job_success_flow(tmp_path, monkeypatch):
                       max_workers=8):
         calls["download"] += 1
         if on_progress is not None:
-            on_progress({"desc": "Fetching 2 files", "done": 0, "total": 2})
-            on_progress({"desc": "Downloading bytes", "done": 500, "total": 1000})
-            on_progress({"desc": "Downloading bytes", "done": 1000, "total": 1000})
+            on_progress({"files": 1, "bytes": 400})
+            on_progress({"files": 2, "bytes": 1000})
         return str(tmp_path / "snap")
 
     monkeypatch.setattr(hf, "download", fake_download)
@@ -196,11 +301,29 @@ def test_pull_job_success_flow(tmp_path, monkeypatch):
     api = job.to_api()
     assert calls["download"] == 1
     assert job.status == "done"
-    assert api["files_total"] == 2 and api["files_done"] == 2
-    assert api["bytes_total"] == 1000 and api["bytes_done"] == 1000
+    assert api["files_done"] == 2
+    assert api["bytes_done"] == 1000
     assert api["snapshot_dir"] == str(tmp_path / "snap")
     assert api["seconds"] >= 0
     assert calls["done"] == [job.id]  # on_done fired exactly once, with the job
+
+
+def test_pull_job_progress_is_monotonic(tmp_path, monkeypatch):
+    def fake_download(repo_id, revision, cache_dir, endpoint, *, on_progress=None, token=None,
+                      max_workers=8):
+        if on_progress is not None:
+            on_progress({"files": 3, "bytes": 900})
+            on_progress({"files": 2, "bytes": 500})  # samples may regress; keep max
+        return str(tmp_path / "snap")
+
+    monkeypatch.setattr(hf, "download", fake_download)
+    job = hf.PullJob("a/b", "main", "https://x", "auto", tmp_path)
+    job.start()
+    deadline = time.time() + 5
+    while job.status == "running" and time.time() < deadline:
+        time.sleep(0.02)
+    assert job.files_done == 3
+    assert job.bytes_done == 900
 
 
 def test_pull_job_error_flow(tmp_path, monkeypatch):

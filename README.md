@@ -1,8 +1,13 @@
 # nvllm
 
-Ollama-style inference suite backed by vLLM — the **NvLLM** model-backend
-inference engine: one `nvllm` CLI, a resident model service, and local agents
-(Claude Code, Codex, …) wired to your models.
+Ollama-style **pure model service** — the **NvLLM** resident inference
+service: one `nvllm` CLI, a resident model service, and two **equal** control
+surfaces (TUI + WebUI). 0.11.0 purification: NvLLM ships **no inference
+engine and no download tool** — after install you pull the latest-stable
+**HF CLI / vLLM / vLLM-Omni** into NvLLM's own isolated environment (from the
+TUI「组件」, the WebUI「组件」, or `nvllm components install`), and NvLLM
+drives them. Your own agent CLIs (Claude Code, Codex, …) point at the service
+directly.
 
 > **中文文档：** [README.zh-CN.md](README.zh-CN.md)
 
@@ -60,7 +65,7 @@ inference engine: one `nvllm` CLI, a resident model service, and local agents
 > `-V` are now answered at the CLI top level (like `--help`), so the natural
 > version flag works again and the installer runs to completion. +2 tests → 221 green.
 >
-> **0.8.2 (this release):** **fast, actionable feedback when a model load fails.**
+> **0.8.2:** **fast, actionable feedback when a model load fails.**
 > A worker that dies during load (OOM, port in use, engine-core crash) now fails
 > within seconds instead of waiting out the full `load_timeout` (default 30 min):
 > the readiness wait watches the worker log for fatal signatures (e.g.
@@ -72,7 +77,7 @@ inference engine: one `nvllm` CLI, a resident model service, and local agents
 > ambient `ANTHROPIC_MODEL` into the spawned session — the model name travels
 > through its settings.json only. +2 tests → 223 green.
 >
-> **0.9.0 (this release):** **an on-demand WebUI + real model downloads.**
+> **0.9.0:** **an on-demand WebUI + real model downloads.**
 > `nvllm webui start|stop|restart|status` brings up a single-file control panel
 > (dashboard / models / pull / mirror settings / live download progress) on its
 > own process (default port 8024, `$NVLLM_WEBUI_PORT`); it consumes **nothing
@@ -87,7 +92,7 @@ inference engine: one `nvllm` CLI, a resident model service, and local agents
 > re-scans the catalog in place — the model appears in `nvllm list` without a
 > restart. +56 tests → 279 green.
 >
-> **0.10.0 (this release):** **two equal control surfaces, a real service
+> **0.10.0:** **two equal control surfaces, a real service
 > lifecycle, and the vLLM engine inside NvLLM's own sandbox.**
 > **TUI + WebUI, no hierarchy:** `nvllm tui` (terminal) and `nvllm webui`
 > (browser) offer the *same* features — dashboard, models, model pull, mirror
@@ -106,6 +111,50 @@ inference engine: one `nvllm` CLI, a resident model service, and local agents
 > system Python. `nvllm engine status|pull` does the same from the CLI.
 > +30 tests → 309 green.
 
+> **0.11.0 (this release):** **purification — NvLLM becomes a *pure model
+> service*.** The install now ships only the service itself (fastapi / uvicorn /
+> httpx / pydantic / pyyaml) — **no vLLM, no huggingface_hub, no engine
+> pre-install** (the `--vllm-version` pin is gone from install.sh /
+> update.sh). After `nvllm start`, pull the pieces you need into NvLLM's own
+> isolated venv — *never the system environment* — from the TUI (「组件」), the
+> WebUI (「组件」 tab) or the CLI (`nvllm components status|install`):
+> **hf-cli** (the Hugging Face CLI — NvLLM drives `hf download` as a
+> subprocess), **vllm** (the inference engine — one `vllm serve` worker per
+> model), **vllm-omni** (the omni-modality extension). The **model cache is
+> NvLLM's own** — `$NVLLM_HOME/hub`, isolated from the system
+> `~/.cache/huggingface` (install.sh migrates existing `models--*` once).
+> The service **must start with no engine** — the preflight is a warning with
+> guidance, not an exit; model loads report the missing engine until it is
+> pulled in. `nvllm launch` is removed — point your own agent CLIs at the
+> service (Anthropic API at `/v1/messages`, OpenAI at `/v1`). The WebUI
+> gains a **「日志」 tab** (TUI parity) and the 引擎 tab becomes **「组件」**.
+> launch.py / engine.py removed, test_components.py added, test_hf reworked to
+> the `hf` subprocess model → **311 green**.
+>
+> **0.12.0 (this release):** **NVFP4 fast path.** NvLLM now recognizes every
+> NVFP4 checkpoint shape in the wild and tunes its workers accordingly:
+> - **Quant detection fixed** — previously only the classic `quant_algo:NVFP4`
+>   shape was read; the other five spellings (MIXED_PRECISION + modelopt, the
+>   compressed-tensors `nvfp4-pack-quantized` group, W4A16_NVFP4, the
+>   `modelopt_mixed` variant, and checkpoints that ship no `quantization_config`
+>   at all) were misreported. Now all six resolve to `nvfp4` (with the
+>   weight-scale-tensor signature as the last resort for no-config models), so
+>   `nvllm list` / `show` / the Router / `doctor` all agree.
+> - **MTP head detection** — a snapshot that ships a multi-token-prediction
+>   head (the marker keys NVIDIA and several families set in `config.json`) is
+>   flagged `has_mtp`. 30 of the local models carry one.
+> - **Automatic NVFP4 worker flags** — an NVFP4-quantized, non-judge worker now
+>   gets the flag set that was validated by hand on GB10: `--load-format
+>   fastsafetensors` (only when the venv actually ships the loader),
+>   `--async-scheduling`, `--max-num-batched-tokens 8192`, and **MTP
+>   speculative decoding** (`--speculative-config {method: mtp, ...}`) when the
+>   model has the head. No manual `NVLLM_WORKER_EXTRA_ARGS` needed.
+> - **New knobs** (env, same `NVLLM_` style): `NVLLM_LOAD_FORMAT` (default
+>   `auto`), `NVLLM_MAX_BATCHED_TOKENS` (default `8192`), `NVLLM_SPECULATIVE`
+>   (`auto` / `on` / `off`, default `auto`), `NVLLM_SPEC_TOKENS` (default `3`).
+> `nvllm doctor` now reports the NVFP4 / MTP model counts and the active
+> tuning knobs → **335 green**.
+>
 Built to serve **NVFP4-quantized** models at full speed on **DGX Spark (GB10)**
 unified memory. It discovers models from your local HuggingFace hub cache,
 serves them on a single fixed port (default **8004**), and exposes the
@@ -142,9 +191,10 @@ nvllm router on                            # activate auto-routing: pick a decis
 nvllm router on --judge acme/DecisionLM    # …or name the judge directly (no prompt)
 nvllm router status                        # show activation state + the decision models in cache
 nvllm router off                           # deactivate auto-routing
-nvllm launch claude -p "hello"       # run Claude Code on the local models
-nvllm launch codex exec "say hi"     # run Codex CLI on the local models
-nvllm launch --list                  # supported agents + availability
+nvllm components status              # installed vs latest-stable: hf-cli / vllm / vllm-omni
+nvllm components install hf-cli      # pull the HF CLI into NvLLM's own venv (fast, pure Python)
+nvllm components install vllm        # then the inference engine (pulls the matching torch+CUDA)
+nvllm components install vllm-omni   # the omni-modality extension (install vllm first)
 nvllm ps                             # loaded (resident) models + UNTIL
 nvllm unload nvidia/Qwen3-8B-NVFP4   # unload a model (nvllm stop = stop the service)
 nvllm logs                           # list log files + tail the service log
@@ -153,36 +203,42 @@ nvllm doctor                         # environment + service health report
 nvllm version                        # CLI + server version
 ```
 
-### Launching local agents (`nvllm launch`)
+### Pulling components into NvLLM's own environment (`nvllm components`)
 
-`nvllm launch` is the Ollama `ollama launch` counterpart: it execs an agent CLI
-in the foreground with its model backend pointed at the running nvllm server —
-no cloud, no API keys.
+Since 0.11.0 NvLLM is a **pure model service**: the install ships no
+inference engine and no download tool. The three components below live in
+NvLLM's own isolated venv (`$NVLLM_HOME/venv`) — never the system
+Python — and are pulled from the TUI (「组件」), the WebUI (「组件」 tab) or
+the CLI:
 
-- **Claude Code** (`nvllm launch claude …`) — the server serves the Anthropic
-  Messages API at `/v1/messages`. The native Claude Code build gates the model
-  name on `ANTHROPIC_MODEL`/`--model` (only known `claude-*` names pass), but
-  accepts **any** model name in `settings.json`'s `model` key — so `launch`
-  writes a small config dir (`<state-dir>/claude-launch/settings.json` with the
-  base URL, token, and your real model) and execs `claude` with
-  `CLAUDE_CONFIG_DIR`. Note: Claude Code always sends `tools` +
-  `tool_choice:"auto"`, so the worker must run with tool support — start the
-  service with
-  `NVLLM_WORKER_EXTRA_ARGS="--enable-auto-tool-choice --tool-call-parser hermes"`
-  (parser name depends on the model family).
-- **Codex / Qwen Code / Gemini CLI / opencode / aider** — OpenAI-protocol agents;
-  `OPENAI_BASE_URL` points at the server's `/v1`.
+- **hf-cli** — the Hugging Face CLI (`huggingface_hub`). NvLLM drives
+  `hf download` as a subprocess (the mirror choice travels in the
+  child env's `HF_ENDPOINT` only); this is what `nvllm pull` uses.
+  Pull it first — pure Python, installs in seconds.
+- **vllm** — the vLLM inference engine. NvLLM spawns one `vllm serve`
+  subprocess per loaded model (pulls the matching torch + CUDA wheels —
+  several GB, one-time).
+- **vllm-omni** — the omni-modality extension: its CLI intercepts vLLM's
+  CLI (passthrough without `--omni`, omni serving with it) and a vLLM
+  plugin entry point registers the omni models. Install `vllm` first.
 
 ```bash
-nvllm launch claude                      # interactive (default model: largest
-                                         # completion-capable model, or --model/-m,
-                                         # or $NVLLM_LAUNCH_MODEL)
-nvllm launch claude -p "review this diff"
-nvllm launch --model nvidia/Qwen3-8B-NVFP4 codex exec "refactor main()"
+nvllm components status                          # installed vs latest-stable, per component
+nvllm components install hf-cli                  # pull the HF CLI (fast, pure Python)
+nvllm components install vllm                    # the engine (a few minutes; needs network)
+nvllm components install vllm-omni               # the omni extension
+`nvllm components install vllm --version 0.31.0`   # pin a specific version
 ```
 
-Everything after the agent name is passed through to the agent verbatim
-(`nvllm`'s own flags go before the agent name).
+An install runs **in the resident service** (one at a time; Ctrl-C just
+detaches — the job keeps running in the service). Until the engine is in
+place the service still starts and serves every control surface — model
+loads simply report the missing engine, with guidance. Your own agent CLIs
+(Claude Code, Codex, …) point at the service directly: Anthropic clients at
+`/v1/messages`, OpenAI clients at `/v1`. Claude Code always sends
+`tools` + `tool_choice:"auto"`, so its worker needs
+`NVLLM_WORKER_EXTRA_ARGS="--enable-auto-tool-choice --tool-call-parser hermes"`
+(start the service with it; the parser name depends on the model family).
 
 The `nvllm run` REPL keeps multi-turn history; `/set temperature 0.7` (or
 `top_p` / `num_predict`) changes sampling for the session. End a line with `\`
@@ -237,13 +293,12 @@ include them.
 | `nvllm status` | — | NvLLM-only (0.10.0): service state — installed / enabled / active / URL |
 | `nvllm tui` | — | NvLLM-only (0.10.0): the terminal control interface — same features as the WebUI |
 | `nvllm webui` | — | NvLLM-only (0.10.0): the browser control interface — on the service's own port (8004) |
-| `nvllm engine status|pull` | — | NvLLM-only (0.10.0): the vLLM project files inside NvLLM's isolated environment |
+| `nvllm components status|install` | — | NvLLM-only (0.11.0): the pieces NvLLM runs on — hf-cli / vllm / vllm-omni — installed into its own isolated venv |
 | `nvllm list` | `ollama list` | NvLLM lists the **local HF cache**; Ollama lists registry-downloaded models |
 | `nvllm run` | `ollama run` | one-shot prompt or interactive REPL |
 | `nvllm ps` | `ollama ps` | loaded models |
 | `nvllm unload MODEL` | `ollama stop` | unload a model (since 0.10.0 `nvllm stop` stops the **service**) |
 | `nvllm show` | `ollama show` | model details |
-| `nvllm launch` | `ollama launch` | start a local agent (Claude Code / Codex / …) on the local models |
 | `nvllm create NAME --from M` | `ollama create` | **metadata only**: base + system + params (NvLLM never copies weights; Ollama builds a GGUF) |
 | `nvllm pull <org>/<name>[:tag]` | `ollama pull` | **real since 0.9.0** — downloads from HuggingFace (official or an auto-selected mirror) into the hub cache the service already serves from; the download runs in the service, so it keeps going after Ctrl-C. Bare names are rejected; `:tag` pins a revision |
 | `nvllm rm NAME` | `ollama rm` | works for **created** models; for HF-cache models it prints guidance (delete the `models--*` dir) |
@@ -418,10 +473,15 @@ git clone https://github.com/FaberEli/NvLLM.git && cd NvLLM
 
 The installer:
 
-1. creates a self-contained install root at `~/.nvllm/` (venv + logs + metadata);
-2. **pulls the vLLM engine** — pinned to the validated baseline **`vllm==0.31.0`**
-   (with its matching torch build for CUDA 13.0); override with `--vllm-version V`;
-3. installs the `nvllm` CLI + its (small) Python dependencies;
+1. creates a self-contained install root at `~/.nvllm/` (venv + logs + metadata
+   + the model cache dir `hub/`);
+2. **installs only the pure service** (0.11.0) — the `nvllm` CLI + its (small)
+   Python dependencies (fastapi / uvicorn / httpx / pydantic / pyyaml); **no
+   vLLM, no huggingface_hub** — the engine and the download tool are pulled in
+   *after* start, as components (`nvllm components install`);
+3. migrates your existing `models--*` cache entries into `$NVLLM_HOME/hub`
+   (once — from 0.11.0 on the model cache is NvLLM's own, isolated from the
+   system `~/.cache/huggingface`);
 4. symlinks `nvllm` into `~/.local/bin` (retiring any legacy `nvllm-serve` link);
 5. installs + enables a systemd **user** service (autostart, restart-on-crash) —
    **the default since 0.8.0**, because NvLLM is a resident service. Pass
@@ -434,9 +494,12 @@ service).
 ### Updating
 
 ```bash
-./scripts/update.sh                 # updates nvllm; keeps vLLM pinned
-./scripts/update.sh --upgrade-vllm  # also follow the latest vLLM release
+./scripts/update.sh                 # updates nvllm (the service + its scripts)
 ```
+
+The service update does **not** touch the components (vLLM / vLLM-Omni / HF CLI)
+— they are upgraded individually with `nvllm components install <name>` (the
+latest stable goes in; an installed version stays put until you ask).
 
 ### Uninstalling (restores the environment)
 
@@ -445,18 +508,23 @@ service).
 ./scripts/uninstall.sh --purge      # …and also deletes the model/JIT caches (destructive)
 ```
 
-By default your **model weights and caches are kept** — the script lists what it
-removes and what it keeps before asking.
+Since 0.11.0 your model weights live in `$NVLLM_HOME/hub` — **inside** the
+install root, so they are removed with it. The **legacy external caches** (the
+system `~/.cache/huggingface`, flashinfer JIT, torch) are kept by default — the
+script lists what it removes and what it keeps before asking.
 
 ### Release (one line)
 
-The release tarball is now **small** (the nvllm source + installer, a few MB).
-The installer creates a venv and `pip install`s the vLLM engine
-(`vllm==0.31.0` → pulls torch+CUDA, one-time ~3-4 GB) plus nvllm, so the target
-needs **network + Python 3.11-3.13**. This mirrors Ollama's shape (small download;
-heavy bits pulled at install) and, unlike the 0.4.0 "bundled venv" release,
-uploads as a **single GitHub asset** (no 2 GB split). `install.sh` still
-auto-detects a sibling `venv/` and skips pip if one is bundled (backward-compat):
+The release tarball is **small** (the nvllm source + installer, a few MB).
+The installer creates a venv and `pip install`s **only the pure service**
+(0.11.0: fastapi / uvicorn / httpx / pydantic / pyyaml — no engine, no
+download tool), so the target needs **network + Python 3.11-3.13** and a few GB
+of disk; the engine (several GB) and the models arrive *later* — pulled into
+the isolated venv as components and model pulls. This mirrors Ollama's shape
+(small download; heavy bits pulled on demand) and, unlike the 0.4.0 "bundled
+venv" release, uploads as a **single GitHub asset** (no 2 GB split).
+`install.sh` still auto-detects a sibling `venv/` and skips pip if one is
+bundled (backward-compat):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/FaberEli/NvLLM/main/scripts/bootstrap.sh | bash
@@ -468,14 +536,14 @@ Build the tarball on any Linux machine (no vLLM/torch needed here — it only
 stages source, so it finishes in seconds):
 
 ```bash
-scripts/build-release.sh        # → dist/nvllm-0.7.0-linux-aarch64.tar.gz (a few MB)
+scripts/build-release.sh        # → dist/nvllm-<version>-linux-aarch64.tar.gz (a few MB)
 ```
 
 then upload that **single** asset to a GitHub Release — the small size means no
 splitting (GitHub's 2 GB single-asset cap is never hit):
 
 ```bash
-gh release create 0.6.0 dist/nvllm-0.6.0-linux-aarch64.tar.gz --title "nvllm 0.6.0"
+gh release create 0.11.0 dist/nvllm-0.11.0-linux-aarch64.tar.gz --title "nvllm 0.11.0"
 ```
 
 Knobs: `NVLLM_VERSION`, `NVLLM_RELEASE_URL`, `NVLLM_HOME`; extra args
@@ -502,9 +570,8 @@ Work from the repo with an editable venv instead:
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e ".[dev]"
-pip install "vllm==0.31.0"          # the engine (validated baseline)
-python -m pytest -q                 # 205 tests, no GPU needed
+pip install -e ".[dev]"             # the pure service — no engine needed
+python -m pytest -q                 # 311 tests, no GPU needed
 ```
 
 ## Quickstart
@@ -563,6 +630,11 @@ Precedence: **CLI flag > environment variable > default**.
 Also honored by workers: `NVLLM_MAX_NUM_SEQS`, `NVLLM_TRUST_REMOTE_CODE`,
 `NVLLM_WORKER_MAX_JOBS`, and `NVLLM_WORKER_EXTRA_ARGS` (raw args appended to every
 `vllm serve`, e.g. `"--enable-auto-tool-choice --tool-call-parser hermes"`).
+Since 0.12.0 the NVFP4 tuning knobs as well: `NVLLM_LOAD_FORMAT` (default
+`auto` — resolves to `fastsafetensors` when the venv ships the loader),
+`NVLLM_MAX_BATCHED_TOKENS` (default `8192`), `NVLLM_SPECULATIVE` (`auto` / `on`
+/ `off`, default `auto` — only applies to models that ship an MTP head), and
+`NVLLM_SPEC_TOKENS` (default `3`).
 
 CLI client commands (the `nvllm` CLI) additionally honor `NVLLM_SERVER` —
 the server URL (default `http://127.0.0.1:8004`); each command also accepts
@@ -579,11 +651,16 @@ the server URL (default `http://127.0.0.1:8004`); each command also accepts
 > `NVLLM_WORKER_MAX_JOBS=2` (or 3–4). The kernels are cached, so subsequent
 > loads are fast.
 
-> **Performance tuning (DGX Spark):** the conservative defaults
-> (`gpu-memory-utilization 0.5`, vLLM default scheduling) leave a lot on the
-> table when NvLLM is the *only* GPU consumer. `NVLLM_WORKER_EXTRA_ARGS`
+> **NVFP4 fast path (0.12.0):** NVFP4 models no longer need any of the flags
+> below — the worker command is built with `--load-format fastsafetensors`
+> (when present in the venv), `--async-scheduling`, `--max-num-batched-tokens
+> 8192`, and MTP speculative decoding for models that ship the head. The
+> remaining knobs are `NVLLM_LOAD_FORMAT` / `NVLLM_MAX_BATCHED_TOKENS` /
+> `NVLLM_SPECULATIVE` / `NVLLM_SPEC_TOKENS`. The hand-tuned example is still
+> the way to run a *dedicated-box* tuning session (higher `gpu-memory-
+> utilization`, tool-call parsers, long context): `NVLLM_WORKER_EXTRA_ARGS`
 > passes raw flags to every `vllm serve` — a verified setup for running
-> coding agents (e.g. Claude Code via `nvllm launch claude`) on a Qwen3-class
+> coding agents (e.g. Claude Code pointed at the service) on a Qwen3-class
 > NVFP4 model, on a dedicated box:
 >
 > ```bash
@@ -666,8 +743,8 @@ Workers (the `vllm serve` subprocesses) always bind `127.0.0.1` regardless of
 | POST | `/api/route` | dry-run: run only the judge, return the choice + distribution (`nvllm route`) |
 | GET | `/v1/models` | OpenAI — list models |
 | POST | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` | OpenAI — inference |
-| POST | `/v1/messages` | Anthropic Messages API — for `nvllm launch claude` & other Anthropic clients (streaming SSE included) |
-| POST/GET | `/v1/aliases` | model-name aliases (client-accepted name → real model), used by `nvllm launch claude` |
+| POST | `/v1/messages` | Anthropic Messages API — for Claude Code & other Anthropic clients (streaming SSE included) |
+| POST/GET | `/v1/aliases` | model-name aliases (client-accepted name → real model), used by Claude Code |
 
 ## Tests
 
@@ -676,9 +753,10 @@ pip install -e ".[dev]"
 python -m pytest -q
 ```
 
-The suite (205 tests) uses a fake HF hub cache and a stub OpenAI-compatible
-worker (including a logprobs-returning stub for the Router), so it runs without a
-GPU or a real vLLM install — it also runs in CI.
+The suite (311 tests) uses a fake HF hub cache, a stub OpenAI-compatible worker
+(including a logprobs-returning stub for the Router) and a fake `hf` / `pip`
+subprocess pair, so it runs without a GPU or a real vLLM install — it also runs
+in CI.
 
 ## What NvLLM is, borrows, and pulls
 
@@ -703,10 +781,17 @@ references and are not part of this repo.)
   prerequisite*, not a code dependency of this repo.
 
 **What it pulls at install / runtime** (none of it is in this repo):
-- **Install:** a pinned **`vllm==0.31.0`** (the validated DGX Spark baseline) +
-  its matching torch/FlashInfer, into an **isolated venv at `~/.nvllm/venv`** —
-  so it does **not** interfere with any vLLM you deploy yourself. Override with
-  `--vllm-version V` / `NVLLM_VLLM_VERSION`.
+- **Install:** only the pure service (fastapi / uvicorn / httpx / pydantic /
+  pyyaml) into an **isolated venv at `~/.nvllm/venv`** — so it does **not**
+  interfere with any Python you deploy yourself (0.11.0: no engine pin at all).
+- **After start (components):** **hf-cli** (the HF CLI), **vllm** (the inference
+  engine — its matching torch/CUDA wheels arrive with it, several GB, one-time)
+  and **vllm-omni** (optional) — pulled into the *same* isolated venv via
+  `nvllm components install <name>` (TUI/WebUI「组件」 do the same).
+- **Runtime:** your **HuggingFace model cache** — NvLLM's own `$NVLLM_HOME/hub`
+  (you supply the weights with `nvllm pull`; NvLLM drives `hf download` as a
+  subprocess) and, for the optional `transformers` judge backend,
+  `transformers` + `torch`.
 - **Runtime:** your **HuggingFace model cache** (you supply the weights with e.g.
   `hf download <org>/<name>`; NvLLM never downloads them) and, for the optional
   `transformers` judge backend, `transformers` + `torch`.
@@ -716,7 +801,8 @@ the resident worker supervisor (spawn / health / LRU-evict / in-flight protectio
 the Ollama + OpenAI + Anthropic tri-protocol proxy with streaming translation;
 the **opt-in decision-model Router** (System One judge, logprob / one-forward
 readout, `nvllm router on` activation + `AutoRouter` option + local-model
-recommendation, `nvllm route` dry-run); `nvllm launch` local agents; and
+recommendation, `nvllm route` dry-run); the **components** (hf-cli / vllm /
+vllm-omni pulled into NvLLM's own isolated venv, 0.11.0); and
 metadata-only virtual models.
 
 ## Licensing
@@ -855,3 +941,19 @@ use.
   and can install them there (`pip install -e`), so the engine never touches
   the system Python — reachable from the TUI, the WebUI (`引擎` tab) and the
   CLI (`nvllm engine status|pull`). +30 tests → **309 green**. ✅
+- **M21 (0.11.0)** — **purification: NvLLM becomes a *pure model service***:
+  the install ships only the service (no vLLM, no huggingface_hub — the
+  `--vllm-version` pin is gone from install.sh / update.sh); after
+  `nvllm start` the user pulls **hf-cli / vllm / vllm-omni** (latest stable
+  on PyPI, disk-cached, pre-releases filtered) into NvLLM's own isolated venv
+  from the TUI「组件」, the WebUI「组件」 tab, or `nvllm components install`;
+  NvLLM drives the `hf` CLI as a subprocess for pulls (the mirror travels in
+  the child env's `HF_ENDPOINT` only) and spawns `vllm serve` (or the
+  omni CLI) per loaded model; the model cache moves to NvLLM's own
+  `$NVLLM_HOME/hub` (install.sh migrates existing `models--*` once); the
+  service starts with no engine (preflight = a warning with guidance, not an
+  exit); `nvllm launch` removed (agent CLIs point at `/v1` +
+  `/v1/messages` directly); the WebUI gains a 「日志」 tab (TUI parity) and
+  its 引擎 tab becomes 「组件」; launch.py / engine.py removed, components.py +
+  test_components.py added, test_hf reworked to the subprocess model →
+  **311 green**. ✅

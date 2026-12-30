@@ -125,13 +125,13 @@ else
 
   command -v "$PYTHON" >/dev/null 2>&1 || die "python interpreter not found: $PYTHON"
   "$PYTHON" -c 'import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] <= (3, 13) else 1)' \
-    || warn "interpreter $PYTHON is not in the validated range 3.11-3.13; vLLM wheels may be unavailable"
+    || warn "interpreter $PYTHON is not in the validated range 3.11-3.13; vLLM wheels may be unavailable later"
   PYVER="$("$PYTHON" -c 'import platform; print(platform.python_version())')"
   log "interpreter: $PYTHON ($PYVER)"
 fi
 
 if ! command -v nvidia-smi >/dev/null 2>&1; then
-  warn "nvidia-smi not found — no CUDA GPU visible; vLLM will install but cannot serve"
+  warn "nvidia-smi not found — no CUDA GPU visible; models will not be servable until a GPU + the vllm component are present"
 fi
 
 if ! curl -sI -m 8 https://pypi.org/simple/ >/dev/null 2>&1; then
@@ -189,17 +189,40 @@ if [ "$PREBUILT" -eq 0 ]; then
   done
   [ -n "$SRC_ROOT" ] || die "could not find the nvllm package source (pyproject.toml + nvllm_service/) near $SCRIPT_DIR"
 
-  log "installing vLLM engine: vllm==$VLLM_VERSION (validated baseline; pulls matching torch+CUDA — needs network)"
-  pip_install "vllm==$VLLM_VERSION"
-
-  log "installing nvllm from: $SRC_ROOT"
+  log "installing the nvllm service (pure — no engine, no download tool): $SRC_ROOT"
   pip_install "$SRC_ROOT"
+fi
+
+# ------------------------------------------------------------- model cache ---
+# 0.11.0: models live in $ROOT/hub (NvLLM's own cache, isolated from the
+# system ~/.cache/huggingface). One-time migration: if the legacy system
+# cache holds models--* entries and the fresh hub does not, move them over
+# so `nvllm list` still shows the user's models after the upgrade.
+HUB="$ROOT/hub"
+LEGACY_HUB="${HF_HUB_CACHE:-${HUGGINGFACE_HUB_CACHE:-${HF_HOME:+$HF_HOME/hub}}}"
+if [ -z "$LEGACY_HUB" ] && [ -n "${HUGGINGFACE_HUB:-}" ]; then
+  LEGACY_HUB="$HUGGINGFACE_HUB"
+fi
+[ -z "$LEGACY_HUB" ] && LEGACY_HUB="$HOME/.cache/huggingface/hub"
+run mkdir -p "$HUB"
+if [ "$DRY_RUN" -ne 1 ] && [ "$HUB" != "$LEGACY_HUB" ]; then
+  legacy_count="$(find "$LEGACY_HUB" -maxdepth 1 -name 'models--*' 2>/dev/null | wc -l)"
+  fresh_count="$(find "$HUB" -maxdepth 1 -name 'models--*' 2>/dev/null | wc -l)"
+  if [ "${legacy_count:-0}" -gt 0 ] && [ "${fresh_count:-0}" -eq 0 ]; then
+    log "migrating $legacy_count model(s) from $LEGACY_HUB into $HUB"
+    for d in "$LEGACY_HUB"/models--*; do
+      [ -d "$d" ] || continue
+      run cp -a "$d" "$HUB/"
+    done
+    warn "migrated models were COPIED — the originals stay in $LEGACY_HUB"
+    warn "(delete them there once you are sure: $LEGACY_HUB/models--*)"
+  fi
 fi
 
 # -------------------------------------------------------------------- smoke ---
 run "$ROOT/venv/bin/nvllm" --version
 if [ "$DRY_RUN" -ne 1 ]; then
-  [ -e "$ROOT/venv/bin/vllm" ] || die "vllm binary missing after install (vllm install failed?)"
+  [ -x "$ROOT/venv/bin/nvllm" ] || die "nvllm binary missing after install (pip install failed?)"
 fi
 
 # ------------------------------------------------------------------- symlink ---
@@ -250,7 +273,7 @@ if [ -d "$REPO_ROOT/.git" ] && command -v git >/dev/null 2>&1; then
   GIT_URL="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)"
 fi
 if [ "$DRY_RUN" -ne 1 ]; then
-  PYTHON="$PYTHON" ROOT="$ROOT" REPO_ROOT="$REPO_ROOT" VLLM_VERSION="$VLLM_VERSION" \
+  PYTHON="$PYTHON" ROOT="$ROOT" REPO_ROOT="$REPO_ROOT" \
   PORT="$PORT" WITH_SERVICE="$SERVICE_OK" GIT_URL="$GIT_URL" PYVER="$PYVER" \
   PREBUILT="$PREBUILT" \
   "$PYTHON" - <<'PY'
@@ -259,7 +282,6 @@ meta = {
     "root": os.environ["ROOT"],
     "source_dir": os.environ["REPO_ROOT"],
     "git_url": os.environ.get("GIT_URL") or None,
-    "vllm": os.environ["VLLM_VERSION"],
     "python": os.environ["PYVER"],
     "port": int(os.environ["PORT"]),
     "service": os.environ["WITH_SERVICE"] == "1",
@@ -269,7 +291,7 @@ meta = {
 with open(os.path.join(os.environ["ROOT"], "install.json"), "w", encoding="utf-8") as f:
     json.dump(meta, f, indent=2)
     f.write("\n")
-print(f"    install.json written (vllm={meta['vllm']}, service={meta['service']})")
+print(f"    install.json written (service={meta['service']})")
 PY
 fi
 
@@ -285,18 +307,23 @@ cat <<EOF
 
 ============================================================
   nvllm installed  (root: $ROOT)
-  vLLM engine: $VLLM_VERSION   |   service port: $PORT
+  pure model service — port: $PORT, models: $ROOT/hub
 ============================================================
 
 Next steps
-  1. Get an NVFP4 model into your HF cache, e.g.:
-       pip install -U "huggingface_hub[cli]"   (or: pip install huggingface_hub)
-       hf download nvidia/Llama-3.1-8B-Instruct-NVFP4
-$STEP2
-$STEP2H
-  3. Control surfaces (equal features, two ways in):
+  1. Start it as a resident service (autostart at boot + auto-restart):
+       nvllm start       (or: nvllm serve for the foreground)
+  2. Pull the pieces you need into NvLLM's own environment
+       (from the TUI「组件」/ WebUI「组件」, or the CLI):
+       nvllm components install hf-cli      (model download — Hugging Face CLI)
+       nvllm components install vllm        (the inference engine)
+       nvllm components status              (installed vs latest stable)
+     Everything lands in $ROOT/venv — never the system Python.
+  3. Get a model into NvLLM's cache (after the hf-cli + vllm steps):
+       nvllm pull nvidia/Llama-3.1-8B-Instruct-NVFP4
+  4. Control surfaces (equal features, two ways in):
        nvllm tui        (terminal)      nvllm webui   (browser, on port $PORT)
-  4. Verify:
+  5. Verify:
        curl -s localhost:$PORT/api/tags | jq
        curl -s localhost:$PORT/v1/chat/completions -d '{
          "model": "nvidia/Llama-3.1-8B-Instruct-NVFP4",

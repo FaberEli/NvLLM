@@ -1,6 +1,6 @@
 """Anthropic Messages API <-> OpenAI chat translation.
 
-Lets Anthropic-protocol clients (notably Claude Code via `nvllm launch claude`)
+Lets Anthropic-protocol clients (Claude Code and the like)
 talk to nvllm workers, which speak OpenAI. The worker path is unchanged: this
 module only translates request bodies in and responses out — the same Worker
 machinery (ensure / track / keep-alive) serves the endpoint.

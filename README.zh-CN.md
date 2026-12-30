@@ -1,6 +1,6 @@
 # nvllm
 
-基于 vLLM 的类 Ollama 推理套件——**NvLLM** 模型后端推理引擎：一个 `nvllm` CLI、一个常驻模型服务，以及接入你本地模型的本地 Agent（Claude Code、Codex 等）。
+类 Ollama 的**纯模型服务**——**NvLLM** 常驻推理服务：一个 `nvllm` CLI、一个常驻模型服务，以及**两套平等**的控制界面（TUI + WebUI）。0.11.0 纯化：NvLLM **不内置推理引擎、不内置下载工具**——安装并 `nvllm start` 之后，从 TUI「组件」、WebUI「组件」页签或 `nvllm components install` 把最新稳定版的 **HF CLI / vLLM / vLLM-Omni** 拉入 NvLLM 自己的隔离环境，之后统一由 NvLLM 驱动。你自己的 Agent CLI（Claude Code、Codex 等）直接指向服务即可。
 
 > **English documentation:** [README.md](README.md)
 
@@ -41,7 +41,7 @@
 > settings.json 的模型名；本会话本身就跑在 NvLLM 上的自用环境暴露了它）。
 > +2 测试 → **223 全绿**。
 >
-> **0.9.0（本版本）：** **按需 WebUI + 真实的模型下载。** `nvllm
+> **0.9.0：** **按需 WebUI + 真实的模型下载。** `nvllm
 > webui start|stop|restart|status` 按需启动单文件控制面板（仪表盘 / 模型 / 拉取
 > / 镜像站设置 / 下载进度）——独立进程（默认 8024 端口，`$NVLLM_WEBUI_PORT`），
 > **平时不启动、不占任何资源**。`nvllm pull <org>/<name>[:tag]`（对标 Ollama，
@@ -53,7 +53,7 @@
 > 原地重扫模型目录——**无需重启**，`nvllm list` 立即可见。+56 测试 → **279
 > 全绿**。
 >
-> **0.10.0（本版本）：** **两套平等的控制界面 + 真正的服务生命周期 + 隔离环境里的
+> **0.10.0：** **两套平等的控制界面 + 真正的服务生命周期 + 隔离环境里的
 > vLLM 引擎。**
 > **TUI 与 WebUI，无权限高低：** `nvllm tui`（终端）与 `nvllm webui`（浏览器）
 > 提供**同样的功能**——仪表盘 / 模型 / 拉取 / 镜像站 / 引擎 / 日志——**只有交互方式
@@ -68,6 +68,44 @@
 > 自己的环境（`$NVLLM_HOME/engine` + 专属 venv）并安装到那里——驱动本地模型的
 > 引擎从��不碰系统 Python。CLI 侧对应 `nvllm engine status|pull`。
 > +30 测试 → **309 全绿**。
+>
+> **0.11.0（本版本）：** **纯化——NvLLM 成为*纯模型服务*。** 安装现在只提供
+> 服务本身（fastapi / uvicorn / httpx / pydantic / pyyaml）——**没有 vLLM、没有
+> huggingface_hub、不再预装引擎**（`--vllm-version` 锁定已从 install.sh /
+> update.sh 移除）。`nvllm start` 之后，从 TUI（「组件」）、WebUI（「组件」
+> 页签）或 CLI（`nvllm components status|install`）把需要的部件拉入 NvLLM
+> 自己的隔离 venv——**绝不动系统环境**：**hf-cli**（Hugging Face CLI——
+> NvLLM 以子进程驱动 `hf download`）、**vllm**（推理引擎——每个模型一个
+> `vllm serve` worker）、**vllm-omni**（全模态扩展）。**模型缓存归 NvLLM
+> 自己**——`$NVLLM_HOME/hub`，与系统 `~/.cache/huggingface` 隔离（install.sh
+> 一次性迁移既有的 `models--*`）。服务**必须能在无引擎时启动**——预检只是
+> 带指引的警告，不退出；在引擎拉入之前，模型加载只会如实报告缺少引擎。
+> `nvllm launch` 已移除——你自己的 Agent CLI 直接指向服务（Anthropic API 在
+> `/v1/messages`，OpenAI 在 `/v1`）。WebUI 新增**「日志」页签**（与 TUI
+> 平级），「引擎」页签变为「**组件**」。launch.py / engine.py 移除，新增
+> components.py + test_components.py，test_hf 重构为 `hf` 子进程模型 →
+> **311 全绿**。
+>
+> **0.12.0（本版本）：** **NVFP4 快路径。** NvLLM 现在能识别市面上所有
+> NVFP4 检查点的形态，并据此自动调优其 worker：
+> - **量化识别修复**——之前只认 `quant_algo:NVFP4` 这一种形态；其余五种
+>   写法（MIXED_PRECISION + modelopt、compressed-tensors 的
+>   `nvfp4-pack-quantized` 组、W4A16_NVFP4、`modelopt_mixed` 变体，以及
+>   完全不带 `quantization_config` 的检查点）全部误报。现在六种一律归一为
+>   `nvfp4`（无 config 的模型以权重 scale 张量特征兜底），`nvllm list` /
+>   `show` / Router / `doctor` 口径一致。
+> - **MTP 头识别**——自带多词预测（speculative）头的检查点（NVIDIA 及多个
+>   家族在 `config.json` 里的标记键）被标为 `has_mtp`；本地 30 个模型带此头。
+> - **NVFP4 worker 自动旗标**——NVFP4 量化、非 judge 的 worker 自动带上在
+>   GB10 上手工验证过的旗标集：`--load-format fastsafetensors`（仅当 venv
+>   实际装有该加载器）、`--async-scheduling`、`--max-num-batched-tokens
+>   8192`，以及模型自带 MTP 头时的**投机解码**（`--speculative-config
+>   {method: mtp, ...}`）。不再需要手工拼 `NVLLM_WORKER_EXTRA_ARGS`。
+> - **新旋钮**（env，同 `NVLLM_` 风格）：`NVLLM_LOAD_FORMAT`（默认
+>   `auto`）、`NVLLM_MAX_BATCHED_TOKENS`（默认 `8192`）、`NVLLM_SPECULATIVE`
+>   （`auto` / `on` / `off`，默认 `auto`）、`NVLLM_SPEC_TOKENS`（默认 `3`）。
+> `nvllm doctor` 现在汇报 NVFP4 / MTP 模型数量与生效的调优旋钮 →
+> **335 全绿**。
 
 为在 **DGX Spark (GB10)** 统一内存上以全速运行 **NVFP4 量化**模型而生。它从本地 HuggingFace hub 缓存中发现模型，在固定单一端口（默认 **8004**）上提供服务，并暴露 **Ollama**（`/api/*`）、**OpenAI**（`/v1/*`）和 **Anthropic**（`/v1/messages`）三套 API。每个模型各跑在自己的 `vllm serve` 子进程中，崩溃相互隔离，监督者可回收并重启。
 
@@ -93,9 +131,10 @@ nvllm router on                            # 激活自动路由：挑选一个�
 nvllm router on --judge acme/DecisionLM    # …或直接指定裁判（不交互）
 nvllm router status                        # 查看激活状态 + 缓存中的决策模型
 nvllm router off                           # 停用自动路由
-nvllm launch claude -p "hello"       # 用本地模型驱动 Claude Code
-nvllm launch codex exec "say hi"     # 用本地模型驱动 Codex CLI
-nvllm launch --list                  # 支持的 Agent + 可用性
+nvllm components status              # 已安装 vs 最新稳定：hf-cli / vllm / vllm-omni
+nvllm components install hf-cli      # 把 HF CLI 拉入 NvLLM 自己的 venv（快，纯 Python）
+nvllm components install vllm        # 然后拉推理引擎（附带拉匹配的 torch+CUDA）
+nvllm components install vllm-omni   # 全模态扩展（先装 vllm）
 nvllm ps                             # 已加载（常驻）模型 + 保留期限
 nvllm unload nvidia/Qwen3-8B-NVFP4   # 卸载一个模型（nvllm stop = 停止服务）
 nvllm logs                           # 列出日志文件 + 查看服务日志尾部
@@ -104,26 +143,38 @@ nvllm doctor                         # 环境 + 服务健康报告
 nvllm version                        # CLI + 服务版本
 ```
 
-### 启动本地 Agent（`nvllm launch`）
+### 把组件拉进 NvLLM 自己的环境（`nvllm components`）
 
-`nvllm launch` 对标 Ollama 的 `ollama launch`：在前台启动一个 Agent CLI，其模型后端指向正在运行的 nvllm 服务——不经过云端、无需 API key。
+0.11.0 起 NvLLM 是**纯模型服务**：安装不内置推理引擎、不内置下载工具。下面
+三个组件住在 NvLLM 自己的隔离 venv（`$NVLLM_HOME/venv`）——**绝不进系统
+Python**——可从 TUI（「组件」）、WebUI（「组件」页签）或 CLI 拉入：
 
-- **Claude Code**（`nvllm launch claude …`）——服务在 `/v1/messages` 提供 Anthropic Messages API。原生 Claude Code 会在本地校验模型名（`ANTHROPIC_MODEL`/`--model` 只接受已知的 `claude-*` 名字），但 `settings.json` 的 `model` 键**接受任意**名字——因此 `launch` 会写一个小型配置目录（`<state-dir>/claude-launch/settings.json`，含 base URL、token 和你的真实模型），并以 `CLAUDE_CONFIG_DIR` 启动 `claude`。注意：Claude Code 总是发送 `tools` + `tool_choice:"auto"`，所以 worker 必须带工具支持——启动服务时加
-  `NVLLM_WORKER_EXTRA_ARGS="--enable-auto-tool-choice --tool-call-parser hermes"`
-  （解析器名视模型家族而定）。
-- **Codex / Qwen Code / Gemini CLI / opencode / aider**——OpenAI 协议 Agent；`OPENAI_BASE_URL` 指向服务的 `/v1`。
+- **hf-cli** — Hugging Face CLI（`huggingface_hub`）。NvLLM 以子进程驱动
+  `hf download`（镜像选择只经由子进程的 `HF_ENDPOINT` 传递）；
+  `nvllm pull` 用的就是它。先拉它——纯 Python，几秒装好。
+- **vllm** — vLLM 推理引擎。NvLLM 为每个加载的模型 spawn 一个
+  `vllm serve` 子进程（会拉匹配的 torch + CUDA wheel——数 GB，一次性）。
+- **vllm-omni** — 全模态扩展：其 CLI 拦截 vLLM 的 CLI（无 `--omni` 时
+  透传、有则跑 omni 服务），vLLM 插件入口注册 omni 模型。先装 `vllm`。
 
 ```bash
-nvllm launch claude                      # 交互式（默认模型：最大的
-                                         # completion 能力模型，或 --model/-m，
-                                         # 或 $NVLLM_LAUNCH_MODEL）
-nvllm launch claude -p "review this diff"
-nvllm launch --model nvidia/Qwen3-8B-NVFP4 codex exec "refactor main()"
+nvllm components status                          # 已安装 vs 最新稳定（每组件）
+nvllm components install hf-cli                  # 拉 HF CLI（快，纯 Python）
+nvllm components install vllm                    # 推理引擎（数分钟；需网络）
+nvllm components install vllm-omni               # 全模态扩展
+nvllm components install vllm --version 0.31.0   # 锁定某个版本
 ```
 
-Agent 名之后的参数原样透传给该 Agent（`nvllm` 自己的旗标放在 Agent 名之前）。
+安装跑在**常驻服务**里（同一时刻一个；Ctrl-C 只是断开跟随——任务在服务里
+继续跑）。在引擎就位之前服务照常启动、所有控制界面照常可用——模型加载只会
+如实报告缺少引擎并给出指引。你自己的 Agent CLI（Claude Code、Codex 等）
+直接指向服务：Anthropic 客户端指 `/v1/messages`，OpenAI 客户端指
+`/v1`。Claude Code 总是发 `tools` + `tool_choice:"auto"`，所以
+它的 worker 需要 `NVLLM_WORKER_EXTRA_ARGS="--enable-auto-tool-choice
+--tool-call-parser hermes"`（启动服务时带上；解析器名视模型家族而定）。
 
-`nvllm run` REPL 保留多轮历史；`/set temperature 0.7`（或 `top_p` / `num_predict`）修改本会话的采样参数。行尾 `\` 续行。
+`nvllm run` REPL 保留多轮历史；`/set temperature 0.7`（或
+`top_p` / `num_predict`）修改本会话的采样参数。行尾 `\` 续行。
 
 ### 虚拟模型（`nvllm create`）
 
@@ -163,14 +214,13 @@ nvllm run <模型> --tools tools.json "查一下北京的天气"      # OpenAI �
 | `nvllm status` | — | NvLLM 独有（0.10.0）：服务状态——已安装 / 自启 / 运行中 / 地址 |
 | `nvllm tui` | — | NvLLM 独有（0.10.0）：终端控制界面——与 WebUI 功能完全相同 |
 | `nvllm webui` | — | NvLLM 独有（0.10.0）：浏览器控制界面——就在服务自己的端口（8004） |
-| `nvllm engine status|pull` | — | NvLLM 独有（0.10.0）：隔离环境里的 vLLM 开源项目文件 |
+| `nvllm components status|install` | — | NvLLM 独有（0.11.0）：NvLLM 运行的部件——hf-cli / vllm / vllm-omni——装入自己的隔离 venv |
 | `nvllm webui start|stop|restart|status` | — | NvLLM 独有（0.9.0）：按需 WebUI——需要时启动控制面板，不用时停止（停止时零开销） |
 | `nvllm list` | `ollama list` | NvLLM 列出**本地 HF 缓存**；Ollama 列出从注册表下载的模型 |
 | `nvllm run` | `ollama run` | 一次性提问或交互式 REPL |
 | `nvllm ps` | `ollama ps` | 已加载的模型 |
 | `nvllm unload MODEL` | `ollama stop` | 卸载模型（0.10.0 起 `nvllm stop` 停止的是**服务**） |
 | `nvllm show` | `ollama show` | 模型详情 |
-| `nvllm launch` | `ollama launch` | 用本地模型启动本地 Agent（Claude Code / Codex / …） |
 | `nvllm create NAME --from M` | `ollama create` | **仅元数据**：基础 + system + 参数（NvLLM 从不复制权重；Ollama 构建 GGUF） |
 | `nvllm pull <org>/<name>[:tag]` | `ollama pull` | **0.9.0 起真实可用**——从 HuggingFace（官方源或自动选中的镜像站）下载到服务读取的 hub 缓存；下载在服务内跑，Ctrl-C 后继续。裸名会被拒绝；`:tag` 锁定版本 |
 | `nvllm rm NAME` | `ollama rm` | 对**创建的**模型有效；对 HF 缓存模型打印指引（删除 `models--*` 目录） |
@@ -286,9 +336,14 @@ git clone https://github.com/FaberEli/NvLLM.git && cd NvLLM
 
 安装器会：
 
-1. 在 `~/.nvllm/` 创建自包含安装根（venv + 日志 + 元数据）；
-2. **拉取 vLLM 引擎**——锁定验证基线 **`vllm==0.31.0`**（含 CUDA 13.0 的匹配 torch 构建）；`--vllm-version V` 覆盖；
-3. 安装 `nvllm` CLI + 其（少量）Python 依赖；
+1. 在 `~/.nvllm/` 创建自包含安装根（venv + 日志 + 元数据 + 模型缓存目录
+   `hub/`）；
+2. **只装纯服务**（0.11.0）——`nvllm` CLI + 其（少量）Python 依赖
+   （fastapi / uvicorn / httpx / pydantic / pyyaml）；**没有 vLLM、没有
+   huggingface_hub**——引擎和下载工具在启动后以组件形式拉入
+   （`nvllm components install`）；
+3. 一次性迁移既有的 `models--*` 缓存到 `$NVLLM_HOME/hub`（0.11.0 起模型
+   缓存归 NvLLM 自己，与系统 `~/.cache/huggingface` 隔离）；
 4. 把 `nvllm` 软链进 `~/.local/bin`（自动清理旧的 `nvllm-serve` 链接）；
 5. 安装并启用 systemd **用户**服务（自启、崩溃重启）——**0.8.0 起的默认**，
    因为 NvLLM 是常驻服务；`--no-service` 可跳过（容器/CI）。无 systemd 时安装
@@ -299,9 +354,12 @@ git clone https://github.com/FaberEli/NvLLM.git && cd NvLLM
 ### 更新
 
 ```bash
-./scripts/update.sh                 # 更新 nvllm；vLLM 保持锁定
-./scripts/update.sh --upgrade-vllm  # 同时跟进 vLLM 最新 release
+./scripts/update.sh                 # 更新 nvllm（服务 + 脚本）
 ```
+
+服务更新**不碰组件**（vLLM / vLLM-Omni / HF CLI）——组件用
+`nvllm components install <name>` 单独升级（拉最新稳定版；已装版本不动，
+除非你主动要）。
 
 ### 卸载（恢复环境）
 
@@ -310,11 +368,13 @@ git clone https://github.com/FaberEli/NvLLM.git && cd NvLLM
 ./scripts/uninstall.sh --purge      # …并删除模型/JIT 缓存（破坏性）
 ```
 
-默认**保留你的模型权重与缓存**——脚本会先列出删什么、留什么，再询问。
+0.11.0 起你的模型权重在 `$NVLLM_HOME/hub` 里——**在安装根内部**，随根
+删除。而**遗留的外部缓存**（系统 `~/.cache/huggingface`、flashinfer JIT、
+torch）默认保留——脚本会先列出删什么、留什么，再询问。
 
 ### Release（一行）
 
-Release tarball 现在是**小型**的（nvllm 源码 + 安装器，几 MB）。安装器创建 venv 并 `pip install` vLLM 引擎（`vllm==0.31.0` → 拉 torch+CUDA，一次性 ~3-4GB）加 nvllm，所以目标机需要**网络 + Python 3.11-3.13**。这与 Ollama 形态一致（小下载；重件安装时拉取），且不同于 0.4.0 的"捆绑 venv" release——以**单个 GitHub 资产**上传（无 2GB 分卷）。`install.sh` 仍会自动检测同级 `venv/`，若捆绑则跳过 pip（向后兼容）：
+Release tarball 是**小型**的（nvllm 源码 + 安装器，几 MB）。安装器创建 venv 并 `pip install` **只装纯服务**（0.11.0：fastapi / uvicorn / httpx / pydantic / pyyaml——无引擎、无下载工具），所以目标机需要**网络 + Python 3.11-3.13** 加几个 GB 磁盘；引擎（数 GB）和模型*之后*才到——作为组件和模型拉取进入隔离环境。这与 Ollama 形态一致（小下载；重件按需拉取），且不同于 0.4.0 的"捆绑 venv" release——以**单个 GitHub 资产**上传（无 2GB 分卷）。`install.sh` 仍会自动检测同级 `venv/`，若捆绑则跳过 pip（向后兼容）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/FaberEli/NvLLM/main/scripts/bootstrap.sh | bash
@@ -325,13 +385,13 @@ curl -fsSL https://raw.githubusercontent.com/FaberEli/NvLLM/main/scripts/bootstr
 在任意 Linux 机器上构建 tarball（此处不需要 vLLM/torch——只暂存源码，几秒完成）：
 
 ```bash
-scripts/build-release.sh        # → dist/nvllm-0.8.2-linux-aarch64.tar.gz（几 MB）
+scripts/build-release.sh        # → dist/nvllm-<version>-linux-aarch64.tar.gz（几 MB）
 ```
 
 然后把这**单个**资产上传到 GitHub Release——体积小，无需分卷（永不触及 GitHub 单资产 2GB 上限）：
 
 ```bash
-gh release create 0.6.0 dist/nvllm-0.6.0-linux-aarch64.tar.gz --title "nvllm 0.6.0"
+gh release create 0.11.0 dist/nvllm-0.11.0-linux-aarch64.tar.gz --title "nvllm 0.11.0"
 ```
 
 可调项：`NVLLM_VERSION`、`NVLLM_RELEASE_URL`、`NVLLM_HOME`；额外参数（如 `--no-service`）透传给安装器。
@@ -356,9 +416,8 @@ systemctl --user status nvllm    # 也可以直接看 systemd 原始状态
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e ".[dev]"
-pip install "vllm==0.31.0"          # 引擎（验证基线）
-python -m pytest -q                 # 219 测试，无需 GPU
+pip install -e ".[dev]"             # 纯服务——无需引擎
+python -m pytest -q                 # 311 测试，无需 GPU
 ```
 
 ## 快速开始
@@ -410,7 +469,7 @@ curl -s localhost:8004/v1/chat/completions -d '{
 
 > Router 激活命令 `nvllm router on` 对应这些旗标——`--judge`、`--candidates`、`--backend {vllm,transformers}`、`--top-logprobs`，外加 `--no-recommend`——并把选择存入 `state_dir()/router.json`（`serve` 时显式 `--router-judge` 仍优先）。
 
-worker 还认：`NVLLM_MAX_NUM_SEQS`、`NVLLM_TRUST_REMOTE_CODE`、`NVLLM_WORKER_MAX_JOBS` 和 `NVLLM_WORKER_EXTRA_ARGS`（追加到每个 `vllm serve` 的原始参数，如 `"--enable-auto-tool-choice --tool-call-parser hermes"`）。
+worker 还认：`NVLLM_MAX_NUM_SEQS`、`NVLLM_TRUST_REMOTE_CODE`、`NVLLM_WORKER_MAX_JOBS` 和 `NVLLM_WORKER_EXTRA_ARGS`（追加到每个 `vllm serve` 的原始参数，如 `"--enable-auto-tool-choice --tool-call-parser hermes"`）。**0.12.0 起**另认 NVFP4 调优旋钮：`NVLLM_LOAD_FORMAT`（默认 `auto`，有 fastsafetensors 时自动走 `fastsafetensors`）、`NVLLM_MAX_BATCHED_TOKENS`（默认 `8192`）、`NVLLM_SPECULATIVE`（`auto` / `on` / `off`，默认 `auto`——仅对自带 MTP 头的模型生效）、`NVLLM_SPEC_TOKENS`（默认 `3`）。
 
 CLI 客户端命令（`nvllm` CLI）还认 `NVLLM_SERVER`——服务 URL（默认 `http://127.0.0.1:8004`）；每条命令也接受 `--server URL`。
 
@@ -418,11 +477,15 @@ CLI 客户端命令（`nvllm` CLI）还认 `NVLLM_SERVER`——服务 URL（默�
 
 > **NVFP4 首次加载（DGX Spark）：** 首个请求会把 FlashInfer CUTLASS NVFP4 GEMM 内核 JIT 编译进 `~/.cache/flashinfer`。这是一次大型、吃内存的构建——默认并行度下会在 Spark 共享 128G 上 OOM 杀 `nvcc`（SIGKILL / exit 137）。设 `NVLLM_WORKER_MAX_JOBS=2`（或 3–4）。内核有缓存，后续加载快。
 
-> **性能调优（DGX Spark）：** 保守默认值（`gpu-memory-utilization 0.5`、vLLM
-> 默认调度）在 NvLLM 是**唯一** GPU 消费者的场景下留了不少余量。
-> `NVLLM_WORKER_EXTRA_ARGS` 会把原始参数透传给每个 `vllm serve`——在专用机上跑
-> 编码 Agent（如 `nvllm launch claude` 跑 Claude Code）于 Qwen3 级 NVFP4 模型，
-> 已验证的一套配置：
+> **NVFP4 快路径（0.12.0）：** NVFP4 模型不需要下面的手工旗标——worker
+> 命令自动带上 `--load-format fastsafetensors`（venv 里有才加）、
+> `--async-scheduling`、`--max-num-batched-tokens 8192`，以及自带 MTP 头
+> 模型的投机解码。可调旋钮：`NVLLM_LOAD_FORMAT` / `NVLLM_MAX_BATCHED_TOKENS`
+> / `NVLLM_SPECULATIVE` / `NVLLM_SPEC_TOKENS`。下面的手工示例仍适用于
+> *专用机*深度调优（更高的 `gpu-memory-utilization`、工具调用解析器、长
+> 上下文）。`NVLLM_WORKER_EXTRA_ARGS` 把原始参数透传给每个 `vllm
+> serve`——在专用机上跑编码 Agent（如把 Claude Code 指向服务）于 Qwen3 级
+> NVFP4 模型，已验证的一套配置：
 >
 > ```bash
 > NVLLM_GPU_MEMORY_UTILIZATION=0.85 \
@@ -485,8 +548,8 @@ worker（`vllm serve` 子进程）无论 `--host` 如何都绑定 `127.0.0.1`，
 | POST | `/api/route` | 干跑：只跑裁判，返回选择 + 分布（`nvllm route`） |
 | GET | `/v1/models` | OpenAI — 列出模型 |
 | POST | `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` | OpenAI — 推理 |
-| POST | `/v1/messages` | Anthropic Messages API — 供 `nvllm launch claude` 及其他 Anthropic 客户端（含 SSE 流式） |
-| POST/GET | `/v1/aliases` | 模型名别名（客户端接受的名字 → 真实模型），`nvllm launch claude` 使用 |
+| POST | `/v1/messages` | Anthropic Messages API — 供 Claude Code 及其他 Anthropic 客户端（含 SSE 流式） |
+| POST/GET | `/v1/aliases` | 模型名别名（客户端接受的名字 → 真实模型），Claude Code 使用 |
 
 ## 测试
 
@@ -495,7 +558,7 @@ pip install -e ".[dev]"
 python -m pytest -q
 ```
 
-测试套件（205 测试）使用伪造 HF hub 缓存和一个 OpenAI 兼容 worker 桩（含为 Router 返回 logprobs 的桩），因此无需 GPU 或真实 vLLM 安装即可运行——也在 CI 中跑。
+测试套件（311 测试）使用伪造 HF hub 缓存、一个 OpenAI 兼容 worker 桩（含为 Router 返回 logprobs 的桩）和伪造的 `hf` / `pip` 子进程对，因此无需 GPU 或真实 vLLM 安装即可运行——也在 CI 中跑。
 
 ## NvLLM 是什么、借鉴什么、拉取什么
 
@@ -507,11 +570,12 @@ python -m pytest -q
 - **Ollama** —— CLI 形态、`/api/*` 端点与"常驻 runner"体验。NvLLM 说这些协议，Ollama 风格客户端可原样工作。
 - **vLLM** —— 推理引擎。NvLLM **以子进程启动 `vllm serve`** 并经 HTTP 与之通信；**不**捆绑或 `import` vLLM 代码。它们是独立程序（类比 Ollama ↔ llama.cpp）。vLLM 是*运行时前提*，不是本仓库的代码依赖。
 
-**安装 / 运行时拉取**（都不在本仓库）：
-- **安装：** 锁定的 **`vllm==0.31.0`**（DGX Spark 验证基线）+ 匹配 torch/FlashInfer，装入 **`~/.nvllm/venv` 的隔离 venv**——因此**不**干扰你自己部署的任何 vLLM。`--vllm-version V` / `NVLLM_VLLM_VERSION` 覆盖。
-- **运行时：** 你的 **HuggingFace 模型缓存**（你用 `hf download <org>/<name>` 等自备权重；NvLLM 从不下载）以及可选 `transformers` 裁判后端所需的 `transformers` + `torch`。
+**安装 / 启动后 / 运行时拉取**（都不在本仓库）：
+- **安装：** 只装纯服务（fastapi / uvicorn / httpx / pydantic / pyyaml）进 **`~/.nvllm/venv` 的隔离 venv**——因此**不**干扰你自己部署的任何 Python（0.11.0：不再有引擎锁定）。
+- **启动后（组件）：** **hf-cli**（HF CLI）、**vllm**（推理引擎——匹配的 torch/CUDA wheel 随它而来，数 GB，一次性）和 **vllm-omni**（可选）——经 `nvllm components install <name>` 拉入*同一个*隔离 venv（TUI/WebUI「组件」页签同理）。
+- **运行时：** 你的 **HuggingFace 模型缓存**——NvLLM 自己的 `$NVLLM_HOME/hub`（你用 `nvllm pull` 自备权重；NvLLM 以子进程驱动 `hf download`）以及可选 `transformers` 裁判后端所需的 `transformers` + `torch`。
 
-**原创构建**：HF 缓存模型发现与能力检测；常驻 worker 监督者（生成 / 健康 / LRU 逐出 / 在途保护）；Ollama + OpenAI + Anthropic 三协议代理与流式转译；**可选的决策模型 Router**（System One 裁判、logprob / 单前向读出、`nvllm router on` 激活 + `AutoRouter` 选项 + 本地模型推荐、`nvllm route` 干跑）；`nvllm launch` 本地 Agent；以及仅元数据的虚拟模型。
+**原创构建**：HF 缓存模型发现与能力检测；常驻 worker 监督者（生成 / 健康 / LRU 逐出 / 在途保护）；Ollama + OpenAI + Anthropic 三协议代理与流式转译；**可选的决策模型 Router**（System One 裁判、logprob / 单前向读出、`nvllm router on` 激活 + `AutoRouter` 选项 + 本地模型推荐、`nvllm route` 干跑）；**组件**（hf-cli / vllm / vllm-omni 拉入 NvLLM 自己的隔离 venv，0.11.0）；以及仅元数据的虚拟模型。
 
 ## 许可证
 
@@ -541,3 +605,16 @@ nvllm 以 **MIT License** 授权（见 [LICENSE](LICENSE)）。
 - **M18 (0.8.2)** — **模型加载失败的快速、可操作反馈**（由 2026-11-06 真实事故驱动：128B 加载 OOM，`vllm serve` 父进程卡在 teardown，请求干等 30 分钟 `load_timeout` 才 502 且只给 "see \<log_path\>"）：就绪等待每轮扫描 worker 日志的**致命启动特征**（`Engine core initialization failed` / `No available memory for the cache blocks` / `Address already in use` / `CUDA out of memory`），命中即 ~1.5s 内失败（父进程存活也照失败）；所有加载失败错误（含 API 502）**携带日志尾部**，原因直接可见；worker 日志**按加载截断**（重试不继承陈旧失败行，顺带修掉测试在真实日志目录留 `acme__*` 残留的问题——`test_workers.py` 以 autouse fixture 把 `NVLLM_LOG_DIR` 指向 `tmp_path`）。另有：`nvllm launch claude` **剥离周边 `ANTHROPIC_MODEL`**——模型名只走 settings.json（自用环境：本会话本身跑在 NvLLM 上，周边已导出该变量，泄漏会致子进程在原生白名单门禁上零请求或静默错模型）。+2 测试 → **223 全绿**。✅
 - **M19 (0.9.0)** — **按需 WebUI + 真实的模型下载**：`nvllm webui start|stop|restart|status` 把单文件控制面板（仪表盘 / 模型 / 拉取 / 镜像站设置 / 实时进度）作为独立进程跑起来（默认 :8024）——**停止时零开销**。`nvllm pull <org>/<name>[:tag]`（对标 Ollama；`--mirror URL` / `--direct`）经新 `hf.py` 引擎从 HuggingFace 下载到服务读取的 hub 缓存；镜像站自动选择先探测官方、再探测镜像（默认含 hf-mirror.com），结果缓存 10 分钟，从不改动 `HF_ENDPOINT`（一份共享 `hf.json`——WebUI 镜像站页签编辑的就是它）。下载跑在常驻服务的任务存储里（同一时刻一个下载，并发拉取返回 409），WebUI 停止、CLI 退出都不影响下载；完成后**原地重扫目录**，`nvllm list` 无需重启即可见新模型。+56 测试（27 test_hf + 25 test_webui + 5 CLI pull，减 1 旧的 pull 拒答测试）→ **279 全绿**。✅
 - **M20 (0.10.0)** — **两套平等的控制界面 + 真正的服务生命周期 + 隔离环境里的 vLLM 引擎**：`nvllm tui`（终端）与 `nvllm webui`（浏览器，现由常驻服务**在自己的端口 8004 直接提供**，:8024 的独立 WebUI 进程已取消）功能完全相同、**没有权限高低**；常驻服务动词 `nvllm start|stop|restart|status`（start = enable + start → 开机自启 + 崩溃自动重启；stop = disable + stop → 同时取消两者；restart = 仅重启 → 自启设置不变），`install.sh` 现在只安装服务单元、不再自动启动（单元用 `Restart=always`），模型卸载改为 `nvllm unload`；新 `engine.py` 把 **vLLM 开源项目文件**拉进 NvLLM 自己的环境（`$NVLLM_HOME/engine` + 专属 venv）并可安装到那里（`pip install -e`），引擎从��不污染系统 Python——TUI、WebUI（「引擎」页签）、CLI（`nvllm engine status|pull`）都能用。+30 测试 → **309 全绿**。✅
+- **M21 (0.11.0)** — **纯化：NvLLM 成为*纯模型服务***：安装只提供
+  服务（无 vLLM、无 huggingface_hub——install.sh / update.sh 里的
+  `--vllm-version` 锁定已移除）；`nvllm start` 之后用户从 TUI「组件」、
+  WebUI「组件」页签或 `nvllm components install` 把 **hf-cli / vllm /
+  vllm-omni**（PyPI 最新稳定版，磁盘缓存，过滤 pre-release）拉入 NvLLM
+  自己的隔离 venv；NvLLM 以子进程驱动 `hf` CLI 做下载（镜像选择只经子
+  进程 env 的 `HF_ENDPOINT` 传递），为每个加载模型 spawn `vllm serve`
+  （或 omni CLI）；模型缓存迁到 NvLLM 自己的 `$NVLLM_HOME/hub`
+  （install.sh 一次性迁移既有 `models--*`）；服务无引擎也能启动（预检 =
+  带指引的警告，不退出）；`nvllm launch` 移除（Agent CLI 直接指
+  `/v1` + `/v1/messages`）；WebUI 新增「日志」页签（与 TUI 平级），「引擎」
+  页签变「组件」；launch.py / engine.py 移除，新增 components.py +
+  test_components.py，test_hf 重构为子进程模型 → **311 全绿**。✅

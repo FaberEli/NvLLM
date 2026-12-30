@@ -8,6 +8,7 @@ unloads it by terminating the process.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import socket
@@ -15,6 +16,7 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
 
@@ -101,11 +103,130 @@ def _venv_bin_dir() -> str:
 
 
 def _vllm_bin() -> str:
-    """The `vllm` executable next to the running interpreter."""
+    """The `vllm` executable next to the running interpreter (isolated venv)."""
     cand = os.path.join(_venv_bin_dir(), "vllm")
     if os.path.exists(cand):
         return cand
     return "vllm"  # fall back to PATH
+
+
+def _omni_bin() -> str:
+    """The `vllm-omni` executable next to the running interpreter.
+
+    It intercepts vLLM's CLI (transparent without --omni), so it is only used
+    for omni-modality models — for those we add the `--omni` flag.
+    """
+    cand = os.path.join(_venv_bin_dir(), "vllm-omni")
+    if os.path.exists(cand):
+        return cand
+    return "vllm-omni"  # fall back to PATH
+
+
+# Marker substrings (lowercased) that mark a snapshot as an omni-modality
+# model — one the plain vLLM engine cannot serve, so NvLLM routes it to the
+# vllm-omni CLI. Kept **generic** (class keywords, never a specific repo), the
+# same way decision-model detection is. Extend at runtime with the
+# NVLLM_OMNI_MARKERS env var (comma-separated extra substrings).
+_OMNI_MODEL_TYPE_MARKERS = ("omni", "minicpmo")
+_OMNI_ARCH_MARKERS = ("omni",)
+
+
+def is_omni_model(info: "ModelInfo") -> bool:
+    """True if this model needs the omni-modality engine (vllm-omni serve --omni).
+
+    Pure (no I/O) and generic: matched on the snapshot's model_type /
+    architectures plus optional user-declared markers.
+    """
+    mt = (info.model_type or "").lower()
+    archs = [a.lower() for a in (info.architectures or [])]
+    for m in _OMNI_MODEL_TYPE_MARKERS:
+        if m in mt:
+            return True
+    for m in _OMNI_ARCH_MARKERS:
+        if any(m in a for a in archs):
+            return True
+    extra = os.environ.get("NVLLM_OMNI_MARKERS", "")
+    for m in (x.strip().lower() for x in extra.split(",")):
+        if m and (m in mt or any(m in a for a in archs)):
+            return True
+    return False
+
+
+def _fastsafe_available() -> bool:
+    """True if the worker venv can load weights via fastsafetensors.
+
+    A dist-info / package-dir scan of the running interpreter site-packages
+    (sysconfig reflects the service venv - the same venv the worker is spawned
+    from). No import is attempted, so a slow or broken venv cannot stall the
+    worker-command construction.
+    """
+    import sysconfig
+
+    try:
+        lib = Path(sysconfig.get_paths().get("purelib", ""))
+    except Exception:
+        return False
+    if not lib.is_dir():
+        return False
+    return any(lib.glob("fastsafetensors-*.dist-info")) or (lib / "fastsafetensors").is_dir()
+
+
+def _serve_cmd(info: "ModelInfo", s: "Settings", port: int, is_judge: bool = False) -> tuple[list[str], bool]:
+    """Build the worker command: plain vllm, or vllm-omni --omni for omni models.
+
+    NVFP4-quantized workers (plain vllm, non-judge) additionally get the
+    fast-load + throughput flag set proven on GB10:
+      - --load-format fastsafetensors when the venv actually ships the loader
+        (a declared vllm dependency; auto falls back to vllm default
+        auto-detect when it does not)
+      - --async-scheduling + --max-num-batched-tokens (token budget per
+        scheduling step; 8192 is the reference value, vllm default is 2048)
+      - MTP speculative decoding (--speculative-config JSON) when the
+        checkpoint ships an MTP head; a model without one is never
+        spec-decoded - that would fail engine startup.
+    """
+    omni = is_omni_model(info)
+    cmd = [
+        _omni_bin() if omni else _vllm_bin(),
+        "serve",
+        info.snapshot_dir,
+        "--host",
+        s.worker_host,
+        "--port",
+        str(port),
+        "--served-model-name",
+        info.name,
+    ]
+    if omni:
+        cmd.append("--omni")
+    if s.worker_max_model_len:
+        cmd += ["--max-model-len", str(s.worker_max_model_len)]
+    if s.worker_gpu_memory_utilization is not None:
+        cmd += ["--gpu-memory-utilization", str(s.worker_gpu_memory_utilization)]
+    if s.worker_max_num_seqs:
+        cmd += ["--max-num-seqs", str(s.worker_max_num_seqs)]
+    if s.worker_trust_remote_code:
+        cmd += ["--trust-remote-code"]
+    if not omni and not is_judge and info.quantization == "nvfp4":
+        # fast weight load; fastsafetensors is a declared vllm dependency and the
+        # loader the reference GB10 NVFP4 run uses - but only when the venv
+        # actually ships it (auto with no loader = skip the flag, vllm auto-detects)
+        load_format = s.worker_load_format or "auto"
+        if load_format == "auto":
+            load_format = "fastsafetensors" if _fastsafe_available() else "auto"
+        if load_format != "auto":
+            cmd += ["--load-format", load_format]
+        cmd += ["--async-scheduling", "--max-num-batched-tokens", str(s.worker_max_batched_tokens)]
+        # MTP spec-decode only for models that ship the head; a model without
+        # one would fail engine startup with --speculative-config method mtp
+        if s.worker_speculative in ("auto", "on") and info.has_mtp:
+            cmd += [
+                "--speculative-config",
+                json.dumps({"method": "mtp", "num_speculative_tokens": s.worker_spec_tokens}),
+            ]
+    # user extra args come last so they can override any of the above
+    cmd += s.worker_extra_args
+    return cmd, omni
 
 
 def _worker_env(settings: Settings) -> dict[str, str]:
@@ -306,26 +427,9 @@ class WorkerManager:
         port = _free_port()
         worker = Worker(info=info, port=port, is_judge=is_judge)
 
-        cmd = [
-            _vllm_bin(),
-            "serve",
-            info.snapshot_dir,
-            "--host",
-            s.worker_host,
-            "--port",
-            str(port),
-            "--served-model-name",
-            info.name,
-        ]
-        if s.worker_max_model_len:
-            cmd += ["--max-model-len", str(s.worker_max_model_len)]
-        if s.worker_gpu_memory_utilization is not None:
-            cmd += ["--gpu-memory-utilization", str(s.worker_gpu_memory_utilization)]
-        if s.worker_max_num_seqs:
-            cmd += ["--max-num-seqs", str(s.worker_max_num_seqs)]
-        if s.worker_trust_remote_code:
-            cmd += ["--trust-remote-code"]
-        cmd += s.worker_extra_args
+        cmd, is_omni = _serve_cmd(info, s, port, is_judge=is_judge)
+        log.info("worker engine: %s%s", "vllm-omni" if is_omni else "vllm",
+                 " (--omni)" if is_omni else "")
 
         logs_dir = s.logs_dir()
         os.makedirs(logs_dir, exist_ok=True)

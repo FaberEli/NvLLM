@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nvllm-serve"
-version = "0.10.0"
-description = "Ollama-style resident inference service backed by vLLM (HF-cache model discovery, opt-in WebUI, HuggingFace pull with mirror auto-selection, opt-in decision-model auto-routing with AutoRouter, Ollama-style CLI)"
+version = "0.12.0"
+description = "Ollama-style pure model service (0.11.0 purification): a resident service that ships NO inference engine and NO download tool. The user pulls the HF CLI / vLLM / vLLM-Omni into NvLLM's own isolated venv from the TUI/WebUI/CLI, then NvLLM drives them. Model cache is NvLLM's own ($NVLLM_HOME/hub). Equal TUI + WebUI surfaces, HuggingFace pull with mirror auto-selection, opt-in decision-model auto-routing with AutoRouter, Ollama-style CLI."
 license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = [
@@ -16,9 +16,9 @@ dependencies = [
     # parses the decision models' model_router.yaml (read_decision_info). Pure
     # Python; its absence is tolerated (detection degrades to file-presence).
     "pyyaml>=6.0",
-    # the `nvllm pull` download engine (the same library the HF CLI uses);
-    # imported lazily inside hf.py so module import stays cheap.
-    "huggingface_hub>=0.34",
+    # NOTE (0.11.0): no huggingface_hub, no vllm. NvLLM is a *pure* model
+    # service - the HF CLI / vLLM / vLLM-Omni are pulled in LATER as
+    # components (components.py) into the isolated venv, never bundled here.
 ]
 
 [project.optional-dependencies]

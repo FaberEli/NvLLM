@@ -34,7 +34,13 @@ def _env_float(name: str, default: float | None = None) -> float | None:
 
 
 def default_hf_hub_root() -> Path:
-    """Default HuggingFace hub cache location (highest precedence first)."""
+    """Default model cache location (highest precedence first).
+
+    0.11.0: the cache is NvLLM's own (<NVLLM_HOME>/hub, default
+    ~/.nvllm/hub) — the purification contract is that NvLLM's models never
+    mix with the system's HuggingFace cache. Explicit HF cache env vars keep
+    higher precedence so an operator can override (e.g. mount a shared cache).
+    """
     for var in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
         v = os.environ.get(var)
         if v:
@@ -42,7 +48,10 @@ def default_hf_hub_root() -> Path:
     hf_home = os.environ.get("HF_HOME") or os.environ.get("HUGGINGFACE_HUB")
     if hf_home:
         return Path(hf_home).expanduser() / "hub"
-    return Path.home() / ".cache" / "huggingface" / "hub"
+    root = os.environ.get("NVLLM_HOME")
+    if root:
+        return Path(root).expanduser() / "hub"
+    return Path.home() / ".nvllm" / "hub"
 
 
 @dataclass
@@ -88,6 +97,27 @@ class Settings:
     worker_extra_args: list[str] = field(
         default_factory=lambda: shlex.split(os.environ.get("NVLLM_WORKER_EXTRA_ARGS", ""))
     )
+    # --- NVFP4 worker tuning (applied to nvfp4-quantized, non-judge workers) ---
+    # Load format for NVFP4 workers. "auto" uses --load-format fastsafetensors
+    # when the isolated venv actually has fastsafetensors (a declared vllm dep;
+    # the fast multi-loader NVIDIA ships its NVFP4 checkpoints for); anything
+    # else (e.g. "safetensors", "hf") is passed through verbatim.
+    worker_load_format: str = field(
+        default_factory=lambda: _env_str("NVLLM_LOAD_FORMAT", "auto") or "auto"
+    )
+    # Token budget per scheduling step for NVFP4 workers (the reference run on
+    # GB10 uses 8192; vllm default is 2048). Applied as --max-num-batched-tokens.
+    worker_max_batched_tokens: int = field(
+        default_factory=lambda: _env_int("NVLLM_MAX_BATCHED_TOKENS", 8192) or 8192
+    )
+    # MTP speculative decoding ("auto" on by default for models that ship an MTP
+    # head; "off" to disable; "on" forces it on any model that has the head — a
+    # model WITHOUT the head is never spec-decoded, it would just fail to start).
+    worker_speculative: str = field(
+        default_factory=lambda: _env_str("NVLLM_SPECULATIVE", "auto") or "auto"
+    )
+    # How many tokens the MTP head drafts per step (reference run: 3).
+    worker_spec_tokens: int = field(default_factory=lambda: _env_int("NVLLM_SPEC_TOKENS", 3) or 3)
 
     # --- routing (Router) ---
     router_judge: str | None = field(default_factory=lambda: _env_str("NVLLM_ROUTER_JUDGE"))

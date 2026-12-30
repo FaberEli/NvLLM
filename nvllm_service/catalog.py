@@ -61,6 +61,10 @@ class ModelInfo:
     vocab_size: int = 0
     parameter_count: int = 0
     quantization: str = ""  # e.g. "nvfp4", "fp8"
+    # True if the checkpoint ships a multi-token-prediction (MTP / speculative) head
+    # the engine can draft with (NVIDIA + several families set the marker keys in
+    # config.json). Workers can enable MTP speculative decoding for such models.
+    has_mtp: bool = False
     embedding_length: int | None = None
     capabilities: set[Capability] = field(default_factory=set)
     supported: bool = True
@@ -85,6 +89,7 @@ class ModelInfo:
             "families": [self.model_type] if self.model_type else [],
             "parameter_size": _fmt_param_size(self.parameter_count),
             "quantization_level": self.quantization,
+            "has_mtp": self.has_mtp,
             "decision_model": self.is_decision_model,
         }
         if self.context_length:

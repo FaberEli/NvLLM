@@ -1,43 +1,41 @@
 #!/usr/bin/env bash
 # nvllm — one-click updater
 #
-# Updates nvllm in place. Update sources, tried in order:
+# Updates the nvllm SERVICE in place (0.11.0: the venv holds only the pure
+# model service — no engine, no download tool). Update sources, tried in
+# order:
 #   1. the recorded local source (repo checkout / release staging) if it still
 #      has a pyproject.toml, else the recorded git URL — the dev/repo path;
 #   2. otherwise a **release tarball** (the Ollama-style small source bundle):
 #      download nvllm-<ver> → extract → run its bundled install.sh (idempotent
-#      upgrade: venv + pip vllm==pin + nvllm). This is the path that makes
-#      `update` work for `curl|bash` installs, whose staging dir is not durable.
-# Force a release with --version V (default: 0.10.0). Then refreshes the
+#      upgrade: venv + pip nvllm + symlink + install.json + hub migration).
+#      This is the path that makes `update` work for `curl|bash` installs.
+# Force a release with --version V (default: 0.12.0). Then refreshes the
 # ~/.local/bin symlink and restarts the systemd user service if it is active.
 #
-# vLLM stays on the pinned version by design (the pin is what was validated on
-# DGX Spark); pass --upgrade-vllm to follow upstream, or --vllm-version V to
-# pin a specific one.
+# vLLM / vLLM-Omni / the HF CLI are *components*: they are not touched by the
+# service update — upgrade them with `nvllm components install <name>` (the
+# latest stable is pulled into NvLLM's own venv; older ones are kept as-is).
 #
 # Usage:
 #   scripts/update.sh [options]
-#     --version V         update from release V (default: 0.10.0) — forces the release path
-#     --upgrade-vllm      upgrade vLLM to the latest release (otherwise keep the pin)
-#     --vllm-version V    install/pin vLLM to exactly V
+#     --version V         update from release V (default: 0.12.0) — forces the release path
 #     --dry-run           print the steps without executing
 #     -h, --help          show this help
 #
 # Environment:
 #   NVLLM_HOME            install root (default: $HOME/.nvllm)
-#   NVLLM_VERSION         default release version for the release path (default: 0.10.0)
+#   NVLLM_VERSION         default release version for the release path (default: 0.12.0)
 #   NVLLM_RELEASE_BASE    release download base (default: GitHub releases of FaberEli/NvLLM)
 
 set -euo pipefail
 
 ROOT="${NVLLM_HOME:-$HOME/.nvllm}"
-UPGRADE_VLLM=0
-VLLM_VERSION=""
 DRY_RUN=0
-RELEASE_VERSION="${NVLLM_VERSION:-0.10.0}"
+RELEASE_VERSION="${NVLLM_VERSION:-0.12.0}"
 WANT_RELEASE=0
 
-usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; }
 
 log()  { printf '\033[1;34m[nvllm]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[nvllm] warning:\033[0m %s\n' "$*" >&2; }
@@ -64,9 +62,8 @@ pip_install() {
 
 # release_update VER — the Ollama-style update path: download the small source
 # tarball for VER, extract it, and run its bundled install.sh (an idempotent
-# upgrade: venv + pip vllm==pin + nvllm + symlink + install.json). This is the
-# path `curl|bash` installs use to update, since their staging dir is not
-# durable; --version V forces it for any install.
+# upgrade: venv + pip nvllm + hub migration + symlink + install.json). This
+# is the path `curl|bash` installs use to update; --version V forces it.
 release_update() {
   local ver="$1"
   local base="${NVLLM_RELEASE_BASE:-https://github.com/FaberEli/NvLLM/releases/download}"
@@ -93,19 +90,8 @@ release_update() {
     if [ -f "$d/install.sh" ] && [ -f "$d/pyproject.toml" ]; then stage="${d%/}"; break; fi
   done
   [ -n "$stage" ] || { rm -rf "$tmp"; die "release $ver layout unexpected (no install.sh + pyproject.toml)"; }
-  # Preserve the existing vllm pin unless --vllm-version / --upgrade-vllm overrides it.
-  local vargs=()
-  if [ -n "$VLLM_VERSION" ]; then
-    vargs+=(--vllm-version "$VLLM_VERSION")
-  elif [ "$UPGRADE_VLLM" -ne 1 ] && [ -n "${META:-}" ]; then
-    vargs+=(--vllm-version "$META")
-  fi
   log "running the release's install.sh (idempotent in-place upgrade)…"
-  bash "$stage/install.sh" --yes ${vargs[@]+"${vargs[@]}"}
-  if [ "$UPGRADE_VLLM" -eq 1 ]; then
-    log "upgrading vLLM to latest (unvalidated — check the changelog)…"
-    "$ROOT/venv/bin/pip" install -U vllm
-  fi
+  bash "$stage/install.sh" --yes
   rm -rf "$tmp"
 }
 
@@ -113,9 +99,6 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --version) RELEASE_VERSION="${2:?--version needs a value}"; WANT_RELEASE=1; shift 2 ;;
     --version=*) RELEASE_VERSION="${1#*=}"; WANT_RELEASE=1; shift ;;
-    --upgrade-vllm) UPGRADE_VLLM=1; shift ;;
-    --vllm-version) VLLM_VERSION="${2:?--vllm-version needs a value}"; shift 2 ;;
-    --vllm-version=*) VLLM_VERSION="${1#*=}"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option: $1 (try --help)" ;;
@@ -125,8 +108,8 @@ done
 [ -f "$ROOT/install.json" ] || die "no install found at $ROOT — run scripts/install.sh first"
 [ -x "$ROOT/venv/bin/python" ] || die "venv missing at $ROOT/venv — run scripts/install.sh first"
 
-META="$("$ROOT/venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["vllm"])' "$ROOT/install.json")"
-log "current install (from $ROOT/install.json): vllm==$META"
+CUR="$("$ROOT/venv/bin/nvllm" --version 2>/dev/null | head -1 || echo 'nvllm')"
+log "current install: $CUR (root: $ROOT)"
 
 # --------------------------------------------------------------------- nvllm ---
 read -r SOURCE_DIR GIT_URL < <("$ROOT/venv/bin/python" -c '
@@ -147,7 +130,7 @@ fi
 
 if [ "$RELEASE_PATH" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
-    log "(dry-run) would download release $RELEASE_VERSION, run its install.sh (venv + pip vllm + nvllm), refresh the symlink, and restart the service"
+    log "(dry-run) would download release $RELEASE_VERSION, run its install.sh (venv + pip nvllm + hub migration), refresh the symlink, and restart the service"
     exit 0
   fi
   release_update "$RELEASE_VERSION"
@@ -172,24 +155,16 @@ else
 fi
 pip_install "$pip_target"
 
-# ----------------------------------------------------------------------- vllm ---
-if [ -n "$VLLM_VERSION" ]; then
-  log "pinning vLLM to vllm==$VLLM_VERSION"
-  pip_install "vllm==$VLLM_VERSION"
-elif [ "$UPGRADE_VLLM" -eq 1 ]; then
-  log "upgrading vLLM to the latest release (unvalidated — check vLLM changelog for breaking changes)"
-  pip_install -U vllm
-else
-  log "keeping vLLM pinned: vllm==$META (use --upgrade-vllm to follow upstream)"
-  pip_install "vllm==$META"
-fi
+# ---- components (vllm / vllm-omni / hf-cli) are untouched by the service ----
+log "components (vllm / vllm-omni / hf-cli) are untouched — upgrade them with"
+log "  nvllm components install <name>   (latest stable, into NvLLM's own venv)"
 
 # --------------------------------------------------------------------- symlink ---
 LINK_DIR="$HOME/.local/bin"
 run mkdir -p "$LINK_DIR"
 run ln -sf "$ROOT/venv/bin/nvllm" "$LINK_DIR/nvllm"
 # retire a legacy nvllm-serve symlink from pre-0.3.0 installs, if it points here
-LEGACY_LINK="$LINK_DIR/nvllm-serve"
+LEGACY_LINK="$HOME/.local/bin/nvllm-serve"
 if [ -L "$LEGACY_LINK" ]; then
   target="$(readlink "$LEGACY_LINK" 2>/dev/null || true)"
   case "$target" in
@@ -206,22 +181,18 @@ if [ "$DRY_RUN" -ne 1 ]; then
     log "restarting legacy systemd user service nvllm-serve"
     systemctl --user restart nvllm-serve
   fi
-fi
 
-# ------------------------------------------------------------- record new vllm ---
-if [ "$DRY_RUN" -ne 1 ]; then
-  NEW_VLLM="$("$ROOT/venv/bin/pip" show vllm 2>/dev/null | awk '/^Version/{print $2}' || true)"
-  [ -z "$NEW_VLLM" ] && NEW_VLLM="$("$ROOT/venv/bin/python" -c 'import vllm; print(vllm.__version__)' 2>/dev/null || echo "$META")"
-  "$ROOT/venv/bin/python" - "$ROOT/install.json" "$NEW_VLLM" <<'PY'
+  # stamp install.json: the update time (the vllm pin key is historical —
+  # components no longer live in install.json; they live in the venv).
+  "$ROOT/venv/bin/python" - "$ROOT/install.json" <<'PY'
 import json, sys
-path, ver = sys.argv[1], sys.argv[2]
+path = sys.argv[1]
 m = json.load(open(path, encoding="utf-8"))
-m["vllm"] = ver
 m["updated_at"] = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(timespec="seconds")
 json.dump(m, open(path, "w", encoding="utf-8"), indent=2)
 open(path, "a", encoding="utf-8").write("\n")
 PY
-  log "updated install.json (vllm==$NEW_VLLM)"
+  log "updated install.json (updated_at)"
 fi
 
 log "done. Verify with:  nvllm --version"

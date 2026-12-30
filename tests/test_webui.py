@@ -24,12 +24,27 @@ def test_page_html_is_the_single_file_ui():
     html = webui.page_html()
     assert html is not None
     assert "NvLLM" in html
-    # the five control surfaces (parallel to the TUI menu)
-    for label in ("仪表盘", "模型", "下载模型", "镜像站", "引擎"):
+    # the control surfaces (parallel to the TUI menu; 0.11.0: 组件 + 日志)
+    for label in ("仪表盘", "模型", "下载模型", "镜像站", "组件", "日志"):
         assert label in html
     # no external assets — it must work offline
     assert "<script src=" not in html
     assert "http://" not in html.split("<script")[0]
+
+
+def test_page_html_components_and_logs_surfaces():
+    """0.11.0: the WebUI carries a 组件 tab (replacing 引擎) and a 日志 tab
+    (parity with the TUI) — both wired to the same /api/* endpoints."""
+    html = webui.page_html()
+    assert "view-components" in html and "view-logs" in html
+    assert "/api/components" in html
+    assert "/api/components/install" in html
+    assert "/api/components/jobs" in html
+    assert "/api/logs" in html
+    # the 0.10.0 engine panel is gone
+    assert "view-engine" not in html
+    assert "/api/engine" not in html
+    assert "engine-pull" not in html
 
 
 def test_page_html_missing_file_returns_none(monkeypatch, tmp_path):
@@ -50,7 +65,8 @@ def test_service_endpoint_reports_the_lifecycle(client):
     body = r.json()
     assert body["up"] is True
     assert "version" in body
-    assert "service" in body and "engine" in body
+    assert "service" in body and "components" in body
+    assert body["components"]["venv"]
 
 
 # ---- the CLI entry -------------------------------------------------------------

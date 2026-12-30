@@ -1,7 +1,7 @@
 """Command-line entry.
 
 ``nvllm`` (console script) and ``python -m nvllm_service`` are the same
-Ollama-style subcommand CLI: serve / list / run / ps / stop / show / launch /
+Ollama-style subcommand CLI: serve / list / run / ps / stop / show /
 version. No arguments prints help.
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from . import __version__, client, daemon, launch, webui
+from . import __version__, client, daemon, webui
 from .config import Settings
 from .main import create_app
 
@@ -37,23 +37,35 @@ def attach_file_logging(logs_dir: Path | str) -> Path:
     return target
 
 
-def _preflight_vllm() -> None:
-    """Fail fast, with actionable guidance, if the vLLM engine binary is missing.
+def _preflight_components() -> None:
+    """Warn (never fail) when NvLLM's isolated environment lacks the engine.
 
-    Without this, the absence of vLLM would only surface on the first request,
-    deep inside worker spawn (a confusing 'worker exited' error). Reuses the
-    same resolution the worker manager uses, so what we check is what we'd run.
+    Purified 0.11.0: the service MUST start before the engine is installed —
+    that is the whole point of pulling components (HF CLI / vLLM / vLLM-Omni)
+    from the control surfaces after install. So this is an advisory warning:
+    the control surfaces come up, and the first model load reports the missing
+    engine with actionable guidance (the worker spawn path does that too).
     """
-    from .workers import _vllm_bin
+    from . import components
+    from .workers import _omni_bin, _vllm_bin
 
-    bin_path = _vllm_bin()
-    if not os.path.isabs(bin_path) and shutil.which(bin_path) is None:
-        sys.exit(
-            "nvllm: the vLLM engine was not found on this system.\n"
-            "  Install it with the one-click installer (from this repo):\n"
-            "      scripts/install.sh\n"
-            "  or, in the same Python environment as nvllm:\n"
-            "      pip install 'vllm==0.31.0'   # validated baseline; see README\n"
+    missing = []
+    vllm = _vllm_bin()
+    if not os.path.isabs(vllm) and shutil.which(vllm) is None:
+        missing.append("vllm")
+    if not (components.venv_bin_dir() / "hf").exists():
+        missing.append("hf-cli")
+    if missing:
+        print(
+            "nvllm: warning — the isolated environment is missing "
+            + ", ".join(missing)
+            + ".\n"
+            "  Pull the pieces you need (into NvLLM's own environment, not the system):\n"
+            "      nvllm components install vllm\n"
+            "      nvllm components install hf-cli\n"
+            "  (or use the 组件 tab in the TUI / WebUI — same features)\n"
+            "  The service is running; model loads will report the missing engine.",
+            file=sys.stderr,
         )
 
 
@@ -109,7 +121,7 @@ def run_server(argv: list[str] | None = None, prog: str = "nvllm serve") -> int:
         s.router_top_logprobs = max(1, args.router_top_logprobs)
 
     attach_file_logging(s.logs_dir())  # service.log — readable via `nvllm logs`
-    _preflight_vllm()
+    _preflight_components()
     app = create_app(s)
 
     import uvicorn
@@ -142,9 +154,9 @@ _REFUSALS: dict[str, str] = {
 _COMMANDS = (
     "serve", "daemon", "help",
     "start", "stop", "restart", "status",  # resident service lifecycle (0.10.0)
-    "tui", "webui", "engine",
+    "tui", "webui", "components",
     "list", "ls", "ps", "show", "run", "create", "rm", "pull", "unload",
-    "route", "router", "launch", "logs", "doctor", "version",
+    "route", "router", "logs", "doctor", "version",
     "push", "login", "cp",  # _REFUSALS above (print guidance)
 )
 
@@ -161,7 +173,9 @@ Usage:
   nvllm status                service state: installed / enabled / active / URL
   nvllm tui                   the terminal control interface (same features as the WebUI)
   nvllm webui [--open]        the browser control interface — on the service port (8004)
-  nvllm engine status|pull    the vLLM engine inside NvLLM's isolated environment
+  nvllm components status     what NvLLM runs on (HF CLI / vLLM / vLLM-Omni)
+  nvllm components install N  pull a piece into NvLLM's own environment
+                              [--version V] (default: latest stable)
   nvllm serve [flags]         start the server in the foreground (see `nvllm serve --help`)
   nvllm daemon <action>       manage the systemd user service: install | status |
                               start | stop | restart | uninstall
@@ -173,23 +187,20 @@ Usage:
   nvllm rm NAME               delete a created (virtual) model (cache models are never deleted)
   nvllm router on|off|status  activate/deactivate auto-routing (resident decision-model judge -> AutoRouter)
   nvllm route TEXT            preview which model 'auto' would route to (dry-run; runs only the judge)
-  nvllm launch [AGENT] [EXTRA]  start an agent CLI (claude/codex/…) on the local service
   nvllm ps                    show loaded (resident) models
   nvllm unload MODEL          unload a model (nvllm stop now stops the *service*)
   nvllm show MODEL            show model details
   nvllm version               show CLI and server versions
   nvllm help                  show this help
 
-Models: `nvllm pull <org>/<name>` downloads from HuggingFace into your local
-HuggingFace cache (default: ~/.cache/huggingface/hub) — with automatic mirror
+Models: `nvllm pull <org>/<name>` downloads from HuggingFace into NvLLM's
+own model cache (default: <NVLLM_HOME>/hub — isolated from the system
+~/.cache/huggingface) — with automatic mirror
 selection when mirrors are configured (the WebUI and the CLI share one
 `hf.json`). Once the download finishes the model appears in `nvllm list`
 without a service restart; a bare name (no org/) is rejected, use `:tag`
 to pin a revision.
 
-Launching agents: `nvllm launch claude -p "hello"` runs Claude Code against the
-local models (Anthropic API served at /v1/messages); codex/qwen/gemini/opencode/
-aider go through the OpenAI API at /v1. See `nvllm launch --list`.
 
 Routing (opt-in): `nvllm router on` scans the cache for "System One" decision
 models, lets you pick the judge (optionally asking a running local model to
@@ -200,14 +211,16 @@ status` / `off` show/clear it. (A judge can also be set per-run with
 `--router-judge`; the default backend is vLLM + logprob scoring.) Preview a
 decision without consuming a backend model: `nvllm route "your text"`.
 
-Engine: the vLLM project files live in NvLLM's own isolated environment
-(<NVLLM_HOME>/engine + <NVLLM_HOME>/venv) — never in the system Python.
-`nvllm engine pull` (or the 引擎 tab in the TUI / WebUI) fetches them and can
-install them into that venv; `nvllm engine status` shows what is there.
+Components: NvLLM ships no engine and no download tool — it is a pure model
+service. The pieces it runs on (the Hugging Face CLI, vLLM, vLLM-Omni) are
+pulled after install into NvLLM's own environment (<NVLLM_HOME>/venv) — never
+into the system Python. `nvllm components status` shows installed vs latest
+stable; `nvllm components install <hf-cli|vllm|vllm-omni>` installs it (or the
+组件 tab in the TUI / WebUI).
 
 Control surfaces: `nvllm tui` (terminal) and `nvllm webui` (browser, on the
 service port) offer the same features — dashboard, models, model pull, mirror
-settings, the engine and the logs. Neither is privileged over the other.
+settings, the components and the logs. Neither is privileged over the other.
 
 Environment: NVLLM_SERVER — server URL (default {client.DEFAULT_URL})
 """
@@ -275,13 +288,6 @@ def _build_parser() -> argparse.ArgumentParser:
     rtr.add_argument("--no-recommend", action="store_true", help="for `on`: skip the 'let a local model recommend' prompt")
     rtr.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
 
-    la = sub.add_parser("launch", help="launch an agent CLI (claude/codex/…) wired to the nvllm server")
-    la.add_argument("--model", "-m", default=None, help="model to use (default: largest completion-capable model, or $NVLLM_LAUNCH_MODEL)")
-    la.add_argument("--list", action="store_true", help="show supported agents and their availability")
-    la.add_argument("agent", nargs="?", default=None, help="agent name (default: first available on PATH)")
-    la.add_argument("extra", nargs=argparse.REMAINDER, help="arguments passed through to the agent (nvllm flags go BEFORE the agent name)")
-    la.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
-
     ul = sub.add_parser("unload", help="unload a loaded model (nvllm stop stops the service)")
     ul.add_argument("model")
     ul.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
@@ -289,11 +295,20 @@ def _build_parser() -> argparse.ArgumentParser:
     tu = sub.add_parser("tui", help="the terminal control interface (same features as the WebUI)")
     tu.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
 
-    en = sub.add_parser("engine", help="the vLLM engine inside NvLLM's isolated environment")
-    en.add_argument("action", choices=["status", "pull"], help="status | pull")
-    en.add_argument("--ref", default=None, help="vLLM version or branch to pull (default: main)")
-    en.add_argument("--no-install", action="store_true", help="fetch the sources only, do not install them")
-    en.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
+    cm = sub.add_parser(
+        "components",
+        help="the pieces NvLLM pulls into its own environment (HF CLI / vLLM / vLLM-Omni)",
+    )
+    cm.add_argument("action", choices=["status", "install"], help="status | install NAME")
+    cm.add_argument(
+        "component",
+        nargs="?",
+        default=None,
+        choices=["hf-cli", "vllm", "vllm-omni"],
+        help="which piece to install",
+    )
+    cm.add_argument("--version", default=None, help="pin a version (default: latest stable)")
+    cm.add_argument("--server", default=None, help="server URL (default $NVLLM_SERVER or http://127.0.0.1:8004)")
 
     lg = sub.add_parser("logs", help="list log files, or tail/follow one (default: service.log)")
     lg.add_argument("name", nargs="?", default=None, help="log file to read (service.log or a model name)")
@@ -420,11 +435,6 @@ def main(argv: list[str] | None = None) -> int:
                 top_logprobs=args.top_logprobs,
                 recommend=not args.no_recommend,
             )
-        if args.command == "launch":
-            extra = list(args.extra or [])
-            if extra and extra[0] == "--":  # argparse's REMAINDER separator
-                extra = extra[1:]
-            return launch.cmd_launch(url, args.agent, args.model, extra, list_only=args.list)
         if args.command == "unload":
             return client.cmd_stop(url, args.model)
         if args.command == "tui":
@@ -433,8 +443,8 @@ def main(argv: list[str] | None = None) -> int:
             from . import tui
 
             return tui.run_tui(url)
-        if args.command == "engine":
-            return client.cmd_engine(url, args.action, ref=args.ref, install=not args.no_install)
+        if args.command == "components":
+            return client.cmd_components(url, args.action, component=args.component, version=args.version)
         if args.command == "logs":
             return client.cmd_logs(url, name=args.name, lines=args.lines, follow=args.follow)
         if args.command == "doctor":

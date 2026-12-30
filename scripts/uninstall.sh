@@ -7,13 +7,15 @@
 # the ~/.local/bin/{nvllm,nvllm-serve} symlinks — restoring the environment to its
 # pre-install state.
 #
-# User assets are KEPT by default: the HuggingFace model cache (your NVFP4
-# weights), the FlashInfer JIT kernel cache, and torch caches. Pass --purge to
-# delete those as well.
+# 0.11.0: the model cache lives INSIDE the install root ($ROOT/hub), so models
+# are removed with the root — that cache is NvLLM's own, isolated from the
+# system. KEPT by default are the LEGACY external caches (the old system
+# ~/.cache/huggingface from pre-0.11 installs, the FlashInfer JIT kernel cache,
+# and torch caches). Pass --purge to delete those as well.
 #
 # Usage:
 #   scripts/uninstall.sh [options]
-#     --purge    also delete the HF model cache, FlashInfer JIT cache, torch caches
+#     --purge    also delete the legacy external caches (old system HF cache, FlashInfer JIT, torch)
 #     --yes      skip the confirmation prompt
 #     -h, --help show this help
 #
@@ -66,6 +68,8 @@ if pkill -9 -f "$PAT" 2>/dev/null; then
 fi
 
 # ------------------------------------------------------------------ user assets ---
+# 0.11.0: $ROOT/hub (the model cache) is inside the root and goes with it —
+# KEPT below lists only the legacy external caches a plain uninstall spares.
 HF_CACHE="${HF_HUB_CACHE:-${HF_HOME:+$HF_HOME/hub}}"
 [ -z "$HF_CACHE" ] && HF_CACHE="$HOME/.cache/huggingface"
 declare -a KEPT=()
@@ -81,7 +85,8 @@ fi
 # ------------------------------------------------------------------- confirm ---
 if [ "$ASSUME_YES" -ne 1 ]; then
   echo "This will remove:"
-  echo "  $ROOT   (venv: vLLM + torch + nvllm-serve, logs, install metadata)"
+  echo "  $ROOT   (venv: nvllm-serve + pulled components, model cache $ROOT/hub, logs, metadata)"
+  echo "          → models in $ROOT/hub are deleted with the root"
   echo "  $HOME/.local/bin/nvllm, $HOME/.local/bin/nvllm-serve   (symlinks)"
   if [ "$PURGE" -eq 1 ]; then
     echo "  plus, with --purge:"
@@ -135,4 +140,4 @@ if [ "$PURGE" -eq 0 ]; then
     [ -e "$d" ] && log "kept: $d"
   done
 fi
-log "uninstall complete — environment restored (models and caches kept)"
+log "uninstall complete — environment restored (legacy external caches kept unless --purge)"

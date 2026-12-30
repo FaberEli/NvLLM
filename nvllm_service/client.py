@@ -274,70 +274,77 @@ def cmd_pull(
             return 0
 
 
-def cmd_engine(
+def cmd_components(
     url: str,
     action: str,
     *,
-    ref: str | None = None,
-    install: bool = True,
+    component: str | None = None,
+    version: str | None = None,
     poll_interval: float = 1.0,
     out_fn=None,
 ) -> int:
-    """`nvllm engine status|pull` — the vLLM engine inside NvLLM's isolated environment.
+    """`nvllm components status|install NAME` — the pieces NvLLM runs on.
 
-    `status` prints what is there (the isolated tree + the installed engine);
-    `pull` fetches the vLLM project files into that tree (and, unless
-    --no-install, installs them into the isolated venv), following the job the
-    service runs in the background.
+    NvLLM ships no engine and no download tool; this is how they get pulled
+    into NvLLM's own isolated environment (the private venv, never the system
+    Python). `status` shows each component (installed vs latest stable);
+    `install` installs/one at a time, and Ctrl-C just detaches (the job keeps
+    running in the service).
     """
     import time as _time
 
     out_fn = out_fn or (lambda *a, **k: print(*a, **k))
     require_server(url)
     if action == "status":
-        data = _get_json(url, "/api/engine")
-        e = data.get("engine") or {}
-        src = e.get("source") or {}
-        inst = e.get("installed") or {}
-        out_fn(f"engine root:  {e.get('root') or '-'}")
-        out_fn(f"isolated venv: {e.get('venv') or '-'}")
-        if src.get("present"):
-            out_fn(f"vLLM sources: {src.get('path')}  @ {src.get('ref') or '?'}"
-                   + (f" ({src.get('commit')})" if src.get("commit") else ""))
-        else:
-            out_fn("vLLM sources: not pulled yet — try:  nvllm engine pull")
-        out_fn(f"installed vLLM: {inst.get('version') or '-'}"
-               + ("  (in the isolated venv)" if inst.get("isolated") else ""))
+        data = _get_json(url, "/api/components")
+        c = data.get("components") or {}
+        out_fn(f"isolated venv: {data.get('venv') or '-'}")
+        for key in ("hf-cli", "vllm", "vllm-omni"):
+            spec = c.get(key) or {}
+            ver = spec.get("version")
+            if ver:
+                state = f"已安装 {ver}" + (f"（最新稳定 {spec.get('latest')}）" if spec.get("latest") and spec["latest"] != ver else "（已是最新）")
+            else:
+                state = f"未安装（最新稳定 {spec.get('latest') or '未知'}）"
+            out_fn(f"{key:<11} {state}")
+            out_fn(f"            {spec.get('desc') or ''}")
         return 0
-    if action != "pull":
-        print(f"nvllm: unknown engine action '{action}' — use: status | pull", file=sys.stderr)
-        return 2
-    body: dict[str, Any] = {"install": bool(install)}
-    if ref:
-        body["ref"] = ref
-    job = _post_json(url, "/api/engine/pull", body)
-    job_id = str(job.get("id"))
-    out_fn(f"engine pull started ({job_id}): ref={ref or 'default'} install={bool(install)}")
-    last_key = ""
-    while True:
-        data = _get_json(url, f"/api/engine/jobs/{job_id}")
-        status = data.get("status")
-        key = f"{data.get('phase')}:{data.get('progress')}"
-        if key != last_key:
-            out_fn(f"  {data.get('phase')} · {data.get('progress')}")
-            last_key = key
-        if status == "done":
-            out_fn("success")
-            out_fn("引擎就绪 — vLLM 的开源项目文件已在 NvLLM 的隔离环境里")
-            return 0
-        if status == "error":
-            print(f"engine pull failed: {data.get('error') or 'unknown error'}", file=sys.stderr)
-            return 1
+    if action == "install":
+        if not component:
+            out_fn("usage: nvllm components install hf-cli|vllm|vllm-omni [--version V]", file=sys.stderr)
+            return 2
+        body = {"component": component}
+        if version:
+            body["version"] = version
         try:
-            _time.sleep(poll_interval)
-        except KeyboardInterrupt:
-            print("\n(cancelled — the pull continues in the service)", file=sys.stderr)
-            return 0
+            job = _post_json(url, "/api/components/install", body)
+        except Exception as e:  # noqa: BLE001 — httpx errors carry the server message
+            print(f"nvllm: {e}", file=sys.stderr)
+            return 1
+        job_id = str(job.get("id"))
+        out_fn(f"component install started ({job_id}): {job.get('spec')}")
+        last_key = ""
+        while True:
+            data = _get_json(url, f"/api/components/jobs/{job_id}")
+            status = data.get("status")
+            key = f"{data.get('phase')}:{data.get('progress')}"
+            if key != last_key:
+                out_fn(f"  {data.get('phase')} · {data.get('progress')}")
+                last_key = key
+            if status == "done":
+                out_fn("success")
+                out_fn("组件已就绪 — 已装入 NvLLM 的隔离环境")
+                return 0
+            if status == "failed":
+                print(f"component install failed: {data.get('error') or 'unknown error'}", file=sys.stderr)
+                return 1
+            try:
+                _time.sleep(poll_interval)
+            except KeyboardInterrupt:
+                print("\n(cancelled — the install continues in the service)", file=sys.stderr)
+                return 0
+    print(f"nvllm: unknown components action '{action}' — use: status | install NAME", file=sys.stderr)
+    return 2
 
 
 def cmd_route(url: str, text: str) -> int:
@@ -440,7 +447,7 @@ def cmd_doctor(url: str) -> int:
     else:
         print("  gpu       : nvidia-smi unavailable (CPU-only box, or not on PATH)")
     m = d.get("models") or {}
-    print(f"  models    : {m.get('supported', '?')}/{m.get('total', '?')} supported, {m.get('decision', 0)} decision model(s)")
+    print(f"  models    : {m.get('supported', '?')}/{m.get('total', '?')} supported, {m.get('decision', 0)} decision model(s), {m.get('nvfp4', 0)} nvfp4, {m.get('mtp', 0)} MTP head(s)")
     workers = d.get("workers") or []
     if workers:
         for w in workers:
